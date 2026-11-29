@@ -28,7 +28,7 @@ from app.media import (
     sign_media_url,
     to_upload_relpath,
 )
-from app.models.candidate import Candidate
+from app.models.candidate import Candidate, format_candidate_code, number_unnumbered
 from app.models.organization import Organization
 from app.models.resume_metadata import ResumeMetadata
 from app.models.user import User
@@ -41,7 +41,9 @@ limiter = Limiter(key_func=user_or_ip_key)
 
 def _get_candidate_with_org_check(db: Session, candidate_id: int, user: User) -> Candidate:
     """Fetch a candidate the caller may access, or 404 (fails closed — see app.authz)."""
-    return authorize_candidate(db, candidate_id, user)
+    candidate = authorize_candidate(db, candidate_id, user)
+    number_unnumbered(db, [candidate])
+    return candidate
 
 
 def _require_whatsapp_allowed(db: Session, user: User) -> None:
@@ -1854,6 +1856,7 @@ def download_interview_archive(
     eval_obj = {
         "candidate": {
             "id": candidate.id,
+            "candidate_code": format_candidate_code(candidate.candidate_seq),
             "name": candidate.name,
             "email": candidate.email,
             "role": candidate.role,
@@ -2428,6 +2431,7 @@ def get_evaluation(candidate_id: CandidateId, db: Session = Depends(get_db), use
     return {
         "candidate": {
             "id": candidate.id,
+            "candidate_code": format_candidate_code(candidate.candidate_seq),
             "name": candidate.name,
             "email": candidate.email,
             "phone": candidate.phone,

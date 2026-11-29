@@ -413,6 +413,54 @@ def test_query_answers_for_the_linked_organization_only(client):
     assert [j["title"] for j in _query(client, other, other_hr, "jobs").json()["jobs"]] == ["Secret Role"]
 
 
+def test_query_candidates_carry_their_candidate_id_and_can_be_found_by_it(client):
+    tenant, other, people = _hiring_world(client, "hire-id")
+    hr = _actor(people[0]["email"])
+    listed = _query(client, tenant, hr, "candidates").json()["candidates"]
+    ids = {c["name"]: c["candidate_id"] for c in listed}
+    # Numbered per organization in the order they were added (the placeholder took 3).
+    assert ids == {"Priya Nair": "CAND-00001", "Ravi Kumar": "CAND-00002"}
+    found = _query(client, tenant, hr, "candidates", {"query": "CAND-00002"}).json()
+    assert [c["name"] for c in found["candidates"]] == ["Ravi Kumar"]
+    # The other organization's CAND-00001 is its own candidate, never this one.
+    other_hr = _actor("hr@hire-id-other-test.com")
+    theirs = _query(client, other, other_hr, "candidates", {"query": "cand-1"}).json()
+    assert [c["name"] for c in theirs["candidates"]] == ["Other Org Person"]
+
+
+def test_candidate_lookup_finds_by_id_name_or_email_for_hr_only(client):
+    tenant, other, people = _hiring_world(client, "hire-look")
+    hr = _actor(people[0]["email"])
+
+    by_id = _query(client, tenant, hr, "candidate_lookup", {"query": "cand-2"})
+    assert by_id.status_code == 200, by_id.text
+    found = by_id.json()["candidates"]
+    assert found[0]["candidate_id"] == "CAND-00002" and found[0]["name"] == "Ravi Kumar"
+    # What joining needs, and nothing from the interview.
+    assert found[0]["email"] == "ravi@hire-look-cand.com"
+    for word in ("score", "cheat", "fit", "high"):
+        assert word not in by_id.text.lower(), word
+
+    by_name = _query(client, tenant, hr, "candidate_lookup", {"query": "priya"}).json()
+    assert [c["name"] for c in by_name["candidates"]] == ["Priya Nair"]
+    assert by_name["candidates"][0]["phone"] == "+91 90000 00001"
+    by_email = _query(client, tenant, hr, "candidate_lookup", {"query": "ravi@hire-look"}).json()
+    assert [c["candidate_id"] for c in by_email["candidates"]] == ["CAND-00002"]
+    # Too short to search, the placeholder of an upload, and another workspace's people: nothing.
+    assert _query(client, tenant, hr, "candidate_lookup", {"query": "p"}).json()["total"] == 0
+    assert _query(client, tenant, hr, "candidate_lookup", {"query": "pending"}).json()["total"] == 0
+    assert _query(client, tenant, hr, "candidate_lookup", {"query": "Other Org"}).json()["total"] == 0
+    # The other workspace's own CAND-00001 is its candidate.
+    theirs = _query(
+        client, other, _actor("hr@hire-look-other-test.com"), "candidate_lookup", {"query": "CAND-00001"}
+    ).json()
+    assert [c["name"] for c in theirs["candidates"]] == ["Other Org Person"]
+
+    # Contact details: AskMira's HR only.
+    mgr = _actor(people[1]["email"], role="recruiter")
+    assert _query(client, tenant, mgr, "candidate_lookup", {"query": "priya"}).status_code == 403
+
+
 def test_query_refuses_strangers_other_workspaces_and_other_tokens(client):
     tenant, other, people = _hiring_world(client, "hire-r")
     hr = _actor(people[0]["email"])

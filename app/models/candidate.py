@@ -1,7 +1,25 @@
 import enum
+import logging
 from datetime import datetime
+from typing import Optional
 
-from sqlalchemy import Boolean, Column, DateTime, Enum, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Enum,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    event,
+    func,
+    text,
+)
+from sqlalchemy.orm import Session, attributes
 
 from app.database import Base
 
@@ -86,9 +104,147 @@ class Candidate(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+    # ── Candidate ID (shown as CAND-00042) ─────────────────────────────────
+    # Numbered per tenant: each organization counts 1, 2, 3… on its own, and a
+    # number is never handed out twice — not after a delete, not to the same
+    # person applying for a second job. Set automatically on insert (see
+    # _number_candidates below); never write these by hand.
+    candidate_seq = Column(Integer, nullable=True)
+    # The organization the number was issued in (NULL = a candidate with no
+    # tenant: no job, or a job without an organization).
+    candidate_seq_org_id = Column(Integer, nullable=True)
+
     __table_args__ = (
         UniqueConstraint('email', 'job_id', name='uq_candidate_email_job'),
+        Index(
+            "uq_candidates_seq_per_org",
+            func.coalesce(candidate_seq_org_id, 0),
+            candidate_seq,
+            unique=True,
+        ),
     )
+
+    @property
+    def candidate_code(self) -> Optional[str]:
+        return format_candidate_code(self.candidate_seq)
+
+
+CANDIDATE_CODE_PREFIX = "CAND-"
+
+
+def format_candidate_code(seq: Optional[int]) -> Optional[str]:
+    """CAND-00042. Widens past 99999 rather than wrapping."""
+    return f"{CANDIDATE_CODE_PREFIX}{seq:05d}" if seq is not None else None
+
+
+def parse_candidate_code(value: Optional[str]) -> Optional[int]:
+    """The number in "CAND-00042" / "cand-42" / "00042", else None."""
+    raw = (value or "").strip().upper()
+    if raw.startswith(CANDIDATE_CODE_PREFIX):
+        raw = raw[len(CANDIDATE_CODE_PREFIX):]
+    return int(raw) if raw.isdigit() and 0 < len(raw) <= 9 else None
+
+
+class CandidateCodeCounter(Base):
+    """Last candidate number issued per tenant. Only ever goes up, so a deleted
+    candidate's number is never issued again. scope_id = organization id, or 0
+    for candidates that belong to no tenant."""
+    __tablename__ = "candidate_code_counters"
+
+    scope_id = Column(Integer, primary_key=True, autoincrement=False)
+    last_number = Column(Integer, nullable=False)
+
+
+# Atomic: concurrent inserts in one tenant queue on this row (released when
+# their transaction ends) and each gets the next number. The first number in a
+# scope starts after any number already used there, so a lost counter row can
+# never make it repeat one. Same SQL on Postgres and SQLite (the unit tests).
+_NEXT_NUMBER = text(
+    """
+    INSERT INTO candidate_code_counters (scope_id, last_number)
+    SELECT :scope, COALESCE(MAX(candidate_seq), 0) + 1
+      FROM candidates
+     WHERE COALESCE(candidate_seq_org_id, 0) = :scope
+    ON CONFLICT (scope_id)
+    DO UPDATE SET last_number = candidate_code_counters.last_number + 1
+    RETURNING last_number
+    """
+)
+
+
+def _tenant_of(connection, job_id: Optional[int]) -> Optional[int]:
+    """A candidate's tenant is its job's organization (same rule as app.authz)."""
+    if job_id is None:
+        return None
+    return connection.execute(
+        text("SELECT organization_id FROM jobs WHERE id = :j"), {"j": job_id}
+    ).scalar()
+
+
+def assign_candidate_number(session: Session, candidate: "Candidate") -> None:
+    """Give `candidate` a number in its tenant unless it already has one there."""
+    connection = session.connection()
+    org_id = _tenant_of(connection, candidate.job_id)
+    if candidate.candidate_seq is not None and candidate.candidate_seq_org_id == org_id:
+        return
+    candidate.candidate_seq = connection.execute(_NEXT_NUMBER, {"scope": org_id or 0}).scalar_one()
+    candidate.candidate_seq_org_id = org_id
+
+
+@event.listens_for(Session, "before_flush")
+def _number_candidates(session, flush_context, instances):
+    """Every path that saves a candidate (manual add, resume upload, apply link,
+    hire into another job, talent agent, scripts) goes through a flush, so the
+    number is set here once instead of in each of them. A candidate moved to a
+    job in ANOTHER tenant gets a new number from that tenant; a move within the
+    tenant keeps its number."""
+    moved = [
+        obj
+        for obj in session.dirty
+        if isinstance(obj, Candidate)
+        and (obj.candidate_seq is None or attributes.get_history(obj, "job_id").has_changes())
+    ]
+    # New rows in the order they were added, so a batch is numbered in order.
+    added = sorted(
+        (obj for obj in session.new if isinstance(obj, Candidate)),
+        key=lambda obj: attributes.instance_state(obj).insert_order or 0,
+    )
+    for candidate in sorted(moved, key=lambda c: c.id or 0) + added:
+        assign_candidate_number(session, candidate)
+
+
+def number_unnumbered(session: Session, candidates) -> None:
+    """Self-heal for rows saved without a number (for example by an instance
+    still running the old code during a deploy). Cheap when all are numbered."""
+    missing = {
+        c.id: c
+        for c in candidates
+        if isinstance(c, Candidate) and c.id is not None and c.candidate_seq is None
+    }
+    if not missing:
+        return
+    # Numbered in a session of its own, so a failure here can't roll back or
+    # expire the caller's rows (get_candidates builds its response from
+    # candidate.__dict__, which is empty on an expired instance).
+    numbered = {}
+    try:
+        with Session(bind=session.get_bind()) as side:
+            rows = (
+                side.query(Candidate)
+                .filter(Candidate.id.in_(list(missing)), Candidate.candidate_seq.is_(None))
+                .order_by(Candidate.id)
+                .all()
+            )
+            for row in rows:
+                assign_candidate_number(side, row)
+                numbered[row.id] = (row.candidate_seq, row.candidate_seq_org_id)
+            side.commit()
+    except Exception:  # a read must never fail over this; the next read retries
+        logging.getLogger(__name__).exception("numbering unnumbered candidates failed")
+        return
+    for cid, (seq, org_id) in numbered.items():
+        attributes.set_committed_value(missing[cid], "candidate_seq", seq)
+        attributes.set_committed_value(missing[cid], "candidate_seq_org_id", org_id)
 
 
 class EmailLog(Base):

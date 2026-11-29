@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.media import UPLOAD_ROOT, resume_file_in_use, safe_unlink_upload, to_upload_relpath
-from app.models.candidate import Candidate, CandidateStatus, EmailLog
+from app.models.candidate import Candidate, CandidateStatus, EmailLog, number_unnumbered
 from app.models.job import Job
 from app.schemas.candidate import CandidateCreate, CandidateUpdate
 
@@ -126,6 +126,7 @@ def get_candidates(
     # candidate's status/stage back to "Scheduled" / "Candidates". This is
     # cheap when nothing is stale (one indexed query that returns 0 rows).
     _reconcile_stale_completed_candidates(db, [c for c, _ in rows])
+    number_unnumbered(db, [c for c, _ in rows])
 
     # Status priority for dedup — higher = keep this one
     _STATUS_PRIORITY = {

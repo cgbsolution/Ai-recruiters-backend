@@ -55,7 +55,7 @@ from app.models.askmira import (
     AskmiraLaunch,
     AskmiraOrgConnection,
 )
-from app.models.candidate import Candidate, CandidateStatus
+from app.models.candidate import Candidate, CandidateStatus, format_candidate_code, parse_candidate_code
 from app.models.interview import InterviewSession, SessionStatus
 from app.models.job import Job, JobStatus
 from app.models.organization import Organization
@@ -778,9 +778,12 @@ def _q_candidates(db: Session, org: Organization, params: dict) -> dict:
         query = query.filter(Candidate.status == status)
     pattern = _search(params)
     if pattern:
-        query = query.filter(or_(
-            Candidate.name.ilike(pattern, escape="\\"), Job.title.ilike(pattern, escape="\\"),
-        ))
+        matches = [Candidate.name.ilike(pattern, escape="\\"), Job.title.ilike(pattern, escape="\\")]
+        # A candidate ID (CAND-00042) finds that candidate.
+        seq = parse_candidate_code(params.get("query"))
+        if seq is not None:
+            matches.append(Candidate.candidate_seq == seq)
+        query = query.filter(or_(*matches))
     total = query.count()
     rows = (
         query.order_by(Candidate.applied_date.desc().nullslast(), Candidate.id.desc())
@@ -791,6 +794,7 @@ def _q_candidates(db: Session, org: Organization, params: dict) -> dict:
         "total": total,
         "candidates": [
             {
+                "candidate_id": format_candidate_code(candidate.candidate_seq),
                 "name": candidate.name,
                 "job": title,
                 "status": candidate.status.value if candidate.status else None,
@@ -872,16 +876,73 @@ def _q_hires(db: Session, org: Organization, params: dict) -> dict:
     return {"total": query.count(), "hires": out}
 
 
+def _q_candidate_lookup(db: Session, org: Organization, params: dict) -> dict:
+    """Candidates by Candidate ID, name or email, with what joining needs: for
+    AskMira's HR only, filling its Add employee form.
+
+    Any candidate of the organization, not only those marked Hired: HR may add
+    someone before the status here is updated. Contact details, because the
+    person is joining; never AI scores, fit scores or anything from the
+    interview.
+    """
+    text = " ".join(str(params.get("query") or "").split())[:100]
+    if len(text) < 2:
+        return {"total": 0, "candidates": []}
+    pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    matches = [
+        Candidate.name.ilike(pattern, escape="\\"),
+        Candidate.email.ilike(pattern, escape="\\"),
+    ]
+    seq = parse_candidate_code(text)
+    if seq is not None:
+        matches.append(Candidate.candidate_seq == seq)
+    query = _org_candidates(db, org).filter(or_(*matches))
+    rows = (
+        query.order_by(
+            # An exact Candidate ID first, then the newest applications.
+            (Candidate.candidate_seq == (seq if seq is not None else -1)).desc(),
+            Candidate.applied_date.desc().nullslast(),
+            Candidate.id.desc(),
+        )
+        .limit(min(max(int(params.get("limit") or 20), 1), 50))
+        .all()
+    )
+    jobs = {
+        job.id: job
+        for job in db.query(Job).filter(Job.id.in_({c.job_id for c, _ in rows if c.job_id}))
+    }
+    out = []
+    for candidate, title in rows:
+        job = jobs.get(candidate.job_id)
+        out.append(
+            {
+                "ref": encode_ref("candidate", candidate.id),
+                "candidate_id": format_candidate_code(candidate.candidate_seq),
+                "name": candidate.name,
+                "email": candidate.email,
+                "phone": candidate.phone,
+                "job": title,
+                "status": candidate.status.value if candidate.status else None,
+                "stage": candidate.candidate_stage,
+                "department": job.department if job else None,
+                "location": candidate.location or (job.location if job else None),
+                "applied_at": _iso(candidate.applied_date),
+            }
+        )
+    return {"total": query.count(), "candidates": out}
+
+
 _QUERIES = {
     "overview": _q_overview,
     "jobs": _q_jobs,
     "candidates": _q_candidates,
     "interviews": _q_interviews,
     "hires": _q_hires,
+    "candidate_lookup": _q_candidate_lookup,
 }
 #: Answers with contact details: only for someone AskMira calls admin (its HR),
 #: who is an admin here too.
-_HR_ONLY = {"hires"}
+_HR_ONLY = {"hires", "candidate_lookup"}
 
 
 def _answer(question: QueryIn) -> dict:

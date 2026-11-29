@@ -147,10 +147,20 @@ class CandidateRead(BaseModel):
     resume_metadata_id: Optional[int] = None
     parsing_status: Optional[str] = None
     parsing_error: Optional[str] = None
+    # Per-tenant number behind candidate_code; not sent on its own.
+    candidate_seq: Optional[int] = Field(default=None, exclude=True)
 
     model_config = {"from_attributes": True}
 
     # ── Derived, response-only fields ────────────────────────────────────────
+    @computed_field
+    @property
+    def candidate_code(self) -> Optional[str]:
+        """Candidate ID shown to recruiters (CAND-00042), unique in the tenant."""
+        from app.models.candidate import format_candidate_code
+
+        return format_candidate_code(self.candidate_seq)
+
     # CandidateRead is only returned by endpoints that already authorized the
     # caller for this candidate, so signing its media here is safe. The raw
     # image / resume_path / recording_link fields are kept unchanged.

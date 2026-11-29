@@ -8,7 +8,7 @@ from app.models.job import (
     JobQuestion,
 )
 from app.models.question import Question
-from app.models.candidate import Candidate
+from app.models.candidate import Candidate, CandidateCodeCounter
 from app.models.interview import (
     InterviewToken,
     InterviewSession,
