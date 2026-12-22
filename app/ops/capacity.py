@@ -105,8 +105,11 @@ def available_minutes(weekly_minutes: int, leave_days: int) -> int:
 def team(db: Session, org_id: int, week_start: date, *, allocatable_only: bool = False,
          user_ids: Optional[Iterable[int]] = None) -> List[Member]:
     """Active members of the organization with this week's capacity, plan and
-    active position count, ordered by name."""
-    q = db.query(User).filter(User.organization_id == org_id, User.is_active.is_(True))
+    active position count, ordered by name. Super admins are platform accounts,
+    not desk staff: they are never listed (as in the admin's user list), so
+    they can't be shown, planned or assigned even when attached to the org."""
+    q = db.query(User).filter(User.organization_id == org_id, User.is_active.is_(True),
+                              User.role != UserRole.super_admin)
     if user_ids is not None:
         q = q.filter(User.id.in_(list(user_ids) or [0]))
     users = q.order_by(sa.func.lower(User.name)).all()

@@ -490,3 +490,54 @@ def test_every_ops_endpoint_refuses_the_wrong_role(client, ops):
                 assert resp.status_code not in (401, 403), (who, method, path, resp.text)
             else:
                 assert resp.status_code == 403, (who, method, path, resp.status_code, resp.text)
+
+
+# ── Super admins are platform accounts, not desk staff ──────────────────────
+
+def test_a_super_admin_attached_to_the_org_is_never_listed_planned_or_assigned(client, ops):
+    from app.models.ops import RecruiterProfile
+
+    with SessionLocal() as db:
+        sam = User(name="Sam Platform", email=f"sam.{ops.tag}@platform.test", role=UserRole.super_admin,
+                   organization_id=ops.org_c, password_hash=hash_password("correct-horse-battery"),
+                   is_active=True, is_email_verified=True)
+        db.add(sam)
+        db.flush()
+        # Even a profile saying "takes positions" (e.g. set before this rule) must not list them.
+        db.add(RecruiterProfile(organization_id=ops.org_c, user_id=sam.id, weekly_minutes=2400, skills=["Java"],
+                                leave=[], is_allocatable=True))
+        db.commit()
+        sam_id = sam.id
+        h_sam = _headers(sam)
+    try:
+        team = client.get("/ops/team", headers=ops.h_admin_c)
+        assert team.status_code == 200, team.text
+        assert sam_id not in {m["user_id"] for m in team.json()}
+
+        board = client.get("/ops/board", headers=ops.h_admin_c).json()
+        assert sam_id not in {lane["user_id"] for lane in board["lanes"]}
+
+        plan = client.get("/ops/plan", headers=ops.h_admin_c).json()
+        assert sam_id not in {p["user_id"] for p in plan["people"]}
+
+        sugg = client.get(f"/ops/jobs/{ops.job2_ref}/suggestions", headers=ops.h_admin_c).json()
+        assert sam_id not in {s["user_id"] for s in sugg["suggestions"]}
+
+        card = _card(client, ops, ops.job2_ref)
+        resp = client.post(f"/ops/jobs/{ops.job2_ref}/assign", headers=ops.h_admin_c,
+                           json={"user_id": sam_id, "role": "owner", "version": card["version"]})
+        assert resp.status_code == 404, resp.text
+
+        resp = client.put(f"/ops/team/{sam_id}", headers=ops.h_admin_c, json={"is_allocatable": False})
+        assert resp.status_code == 404, resp.text
+
+        # They can still run the org's desk themselves.
+        own = client.get("/ops/board", headers=h_sam)
+        assert own.status_code == 200, own.text
+        assert own.json()["me"]["can_allocate"] is True
+    finally:
+        with SessionLocal() as db:
+            db.query(RecruiterProfile).filter(RecruiterProfile.user_id == sam_id).delete()
+            db.query(AuditLog).filter(AuditLog.subject_type == "user", AuditLog.subject_id == str(sam_id)).delete()
+            db.query(User).filter(User.id == sam_id).delete()
+            db.commit()

@@ -171,7 +171,8 @@ def _clean_skills(items: Any) -> List[str]:
 def update_member(db: Session, caller: OpsCaller, user_id: int, data: Dict[str, Any]) -> dict:
     require_admin(caller)
     user = db.get(User, user_id)
-    if user is None or user.organization_id != caller.org_id or not user.is_active:
+    if (user is None or user.organization_id != caller.org_id or not user.is_active
+            or user.role == UserRole.super_admin):
         raise _err(404, "not_found", "Person not found")
     changed: List[str] = []
     if "can_allocate" in data:
