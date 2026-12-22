@@ -9,6 +9,7 @@ from app.models.job import (
 )
 from app.models.question import Question
 from app.models.candidate import Candidate, CandidateCodeCounter
+from app.models.candidate_portal import CandidatePortalCode
 from app.models.interview import (
     InterviewToken,
     InterviewSession,

@@ -148,7 +148,12 @@ def signup(request: Request, body: SignUpRequest, db: Session = Depends(get_db))
         if not org:
             raise HTTPException(
                 status_code=403,
-                detail=f"Your email domain '{email_domain}' is not associated with any registered organization. Please contact your administrator.",
+                # Candidates land here too: they sign in to the candidate
+                # portal with a code instead (app.routers.candidate_portal).
+                detail=(
+                    f"Sign-up is for recruiters of a registered company, and '{email_domain}' is not one. "
+                    "Applied for a job? Use candidate sign-in instead."
+                ),
             )
         organization_id = org.id
 

@@ -1124,29 +1124,13 @@ async def _reparse_for_existing_candidate(candidate_id: int, file_path: str) -> 
             db.close()
 
 
-@router.post(
-    "/{candidate_id}/replace-resume",
-    response_model=CandidateRead,
-    summary="Upload or replace resume for an existing candidate",
-    description=(
-        "Upload a PDF/DOC/DOCX resume for an existing candidate. The new file "
-        "replaces any previously uploaded resume, the resume is re-parsed, and "
-        "the fit score is recomputed.\n\n"
-        "Preserves the candidate's identity (email, DB row, interview state) — "
-        "only `resume_path`, parsed metadata, and `resume_fit_score` are updated.\n\n"
-        "**Content-Type:** `multipart/form-data`"
-    ),
-)
-@limiter.limit("20/minute")
-async def replace_resume(
-    request: Request,
-    candidate_id: CandidateId,
-    file: UploadFile = File(...),
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
-):
-    candidate = _get_candidate_with_org_check(db, candidate_id, user)
+async def store_replacement_resume(db: Session, candidate: Candidate, file: UploadFile) -> None:
+    """Check, store and parse a new resume for an existing candidate, replacing
+    the old file. Raises HTTPException when the file is refused.
 
+    Shared by a recruiter's "replace resume" and a candidate's own upload from
+    the candidate portal, so both get the same type, size, content and safety
+    checks and the same re-parse and fit-score recompute."""
     if file.content_type not in ALLOWED_RESUME_TYPES:
         ext = Path(file.filename).suffix.upper() if file.filename else "Unknown"
         raise HTTPException(
@@ -1170,6 +1154,18 @@ async def replace_resume(
     # Parse synchronously so the caller receives the updated candidate
     await _reparse_for_existing_candidate(candidate.id, new_path)
 
+    # A file that passed every check above is the person's resume even when
+    # its text can't be read (a scan, an image-only PDF). The re-parse rolls
+    # back on such a file, which used to leave the old resume attached and the
+    # new one orphaned while the upload reported success. Attach it; the
+    # failed read stays visible as parsing_status="failed".
+    stored = db.query(Candidate.resume_path).filter(Candidate.id == candidate.id).scalar()
+    if stored != new_path:
+        db.query(Candidate).filter(Candidate.id == candidate.id).update(
+            {Candidate.resume_path: new_path}, synchronize_session=False
+        )
+        db.commit()
+
     # Best-effort cleanup of the previous file: only inside the resumes folder
     # (resume_path used to be client-writable and reached os.remove as-is), and
     # only when no row still points at it — this candidate after a failed
@@ -1177,6 +1173,30 @@ async def replace_resume(
     if old_path and old_path != new_path and not resume_file_in_use(db, old_path):
         safe_unlink_upload(old_path, ["resumes"])
 
+
+@router.post(
+    "/{candidate_id}/replace-resume",
+    response_model=CandidateRead,
+    summary="Upload or replace resume for an existing candidate",
+    description=(
+        "Upload a PDF/DOC/DOCX resume for an existing candidate. The new file "
+        "replaces any previously uploaded resume, the resume is re-parsed, and "
+        "the fit score is recomputed.\n\n"
+        "Preserves the candidate's identity (email, DB row, interview state) — "
+        "only `resume_path`, parsed metadata, and `resume_fit_score` are updated.\n\n"
+        "**Content-Type:** `multipart/form-data`"
+    ),
+)
+@limiter.limit("20/minute")
+async def replace_resume(
+    request: Request,
+    candidate_id: CandidateId,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    candidate = _get_candidate_with_org_check(db, candidate_id, user)
+    await store_replacement_resume(db, candidate, file)
     db.expire_all()
     refreshed = db.query(Candidate).filter(Candidate.id == candidate_id).first()
     if not refreshed:

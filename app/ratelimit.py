@@ -123,3 +123,11 @@ failed_logins = SlidingWindowCounter(limit=10, window_seconds=15 * 60)
 # usual generic reply, so this neither reveals accounts nor lets anyone use
 # the endpoint to flood a mailbox.
 password_reset_requests = SlidingWindowCounter(limit=3, window_seconds=60 * 60)
+
+# Candidate portal (app.routers.candidate_portal), keyed on the email address:
+# at most 5 sign-in codes an hour (counted whether or not the address has
+# applications, so a refusal says nothing about it), 10 wrong codes per 15
+# minutes, and 5 resume uploads a day (each one is parsed and scored by AI).
+portal_code_requests = SlidingWindowCounter(limit=5, window_seconds=60 * 60)
+portal_failed_codes = SlidingWindowCounter(limit=10, window_seconds=15 * 60)
+portal_resume_uploads = SlidingWindowCounter(limit=5, window_seconds=24 * 60 * 60)
