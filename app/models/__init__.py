@@ -66,3 +66,5 @@ from app.models.ops import (
 import app.talent.retention  # noqa: E402,F401
 # Job candidates follow their profile's current resume when it is replaced.
 import app.services.resume_links  # noqa: E402,F401
+# Candidate changes are recorded as Control Center work events (who did what).
+import app.ops.events  # noqa: E402,F401

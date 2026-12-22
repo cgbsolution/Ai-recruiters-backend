@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import get_db
 from app.models.user import User, UserRole
+from app.ops.credit import credit_session
 
 # ── Password Hashing (using bcrypt directly — passlib has Python 3.14 issues)
 PASSWORD_MIN_LENGTH = 8
@@ -170,6 +171,9 @@ def get_current_user(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Your organization's account is suspended. Contact support.",
             )
+    # Work saved through this request's session (the same session the route
+    # gets) is credited to this person in the Control Center's output.
+    credit_session(db, user.id)
     return user
 
 

@@ -24,9 +24,9 @@ from app.auth import get_current_user
 from app.authz import authorize_job
 from app.database import get_db
 from app.models.job import Job
-from app.ops import board, setup, suggest
+from app.ops import backfill, board, output, plan, setup, submissions, suggest
 from app.ops.access import OpsCaller, admin_caller, allocator_caller, board_caller, ops_caller
-from app.refs import JobId
+from app.refs import CandidateId, JobId
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
@@ -201,3 +201,90 @@ def get_team(caller: OpsCaller = Depends(admin_caller), db: Session = Depends(ge
 def put_member(user_id: int, body: MemberIn, caller: OpsCaller = Depends(admin_caller),
                db: Session = Depends(get_db)):
     return setup.update_member(db, caller, user_id, body.model_dump(exclude_unset=True))
+
+
+# ── Candidates: the submitted step ──────────────────────────────────────────
+
+@router.get("/jobs/{job_id}/candidates", summary="A position's candidates and whether each was submitted")
+def get_position_candidates(job_id: JobId, caller: OpsCaller = Depends(board_caller), db: Session = Depends(get_db)):
+    return submissions.job_candidates(db, caller, _job(db, caller, job_id))
+
+
+@router.post("/candidates/{candidate_id}/submitted",
+             summary="Record that a candidate was submitted to the client (allocators, owner, support)")
+def post_submitted(candidate_id: CandidateId, caller: OpsCaller = Depends(board_caller),
+                   db: Session = Depends(get_db)):
+    return submissions.mark_submitted(db, caller, candidate_id)
+
+
+# ── Week plan ───────────────────────────────────────────────────────────────
+
+@router.get("/plan", summary="The team's planned hours by day for one week")
+def get_plan(week: Optional[date] = Query(None, description="Any day in the week; default this week"),
+             caller: OpsCaller = Depends(board_caller), db: Session = Depends(get_db)):
+    from app.ops import capacity
+
+    return plan.week_plan(db, caller, week or capacity.org_today(db, caller.org_id))
+
+
+class BlockIn(BaseModel):
+    work_date: date
+    minutes: int
+    activity: str
+    note: Optional[str] = Field(None, max_length=300)
+
+
+class PlanIn(BaseModel):
+    week_start: date = Field(..., description="Any day in the week being replaced")
+    blocks: List[BlockIn] = Field(default_factory=list, max_length=70)
+    confirm_over_capacity: bool = False
+
+
+@router.put("/assignments/{assignment_id}/plan",
+            summary="Replace one person's planned hours on a position for a week (allocators, owner)")
+def put_plan(assignment_id: int, body: PlanIn, caller: OpsCaller = Depends(board_caller),
+             db: Session = Depends(get_db)):
+    return plan.set_plan(db, caller, assignment_id, week_start=body.week_start,
+                         blocks=[b.model_dump() for b in body.blocks],
+                         confirm_over_capacity=body.confirm_over_capacity)
+
+
+class MoveBlockIn(BaseModel):
+    work_date: date
+    user_id: Optional[int] = None
+    add_support: bool = False
+    confirm_over_capacity: bool = False
+
+
+@router.post("/plan-blocks/{block_id}/move",
+             summary="Move planned hours to another day or person on the same position (allocators, owner)")
+def post_move_block(block_id: int, body: MoveBlockIn, caller: OpsCaller = Depends(board_caller),
+                    db: Session = Depends(get_db)):
+    return plan.move_block(db, caller, block_id, work_date=body.work_date, user_id=body.user_id,
+                           add_support=body.add_support, confirm_over_capacity=body.confirm_over_capacity)
+
+
+# ── Output ──────────────────────────────────────────────────────────────────
+
+@router.get("/output", summary="Work done by person, client or position against plan (recruiters see themselves)")
+def get_output(
+    from_: Optional[date] = Query(None, alias="from", description="First local day; default Monday this week"),
+    to: Optional[date] = Query(None, description="Last local day, inclusive"),
+    group: str = Query("user", description="'user', 'client' or 'job'"),
+    caller: OpsCaller = Depends(board_caller),
+    db: Session = Depends(get_db),
+):
+    return output.output(db, caller, start=from_, end=to, group=group)
+
+
+# ── Backfill (admins) ───────────────────────────────────────────────────────
+
+@router.post("/backfill", summary="Add past work and missing positions for this organization (admins; rerunnable)")
+def post_backfill(caller: OpsCaller = Depends(admin_caller), db: Session = Depends(get_db)):
+    from app.talent.audit import audit
+
+    result = backfill.run(db, caller.org_id)
+    audit(db, actor=caller.actor, action="ops.backfill.run", subject_type="organization",
+          subject_id=caller.org_id, organization_id=caller.org_id, detail=result)
+    db.commit()
+    return result

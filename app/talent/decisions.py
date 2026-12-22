@@ -42,6 +42,10 @@ def submit_to_client(db: Session, match: JobMatch, user, note: Optional[str] = N
     audit(db, actor=user_actor(user), action="match.submitted_to_client", subject_type="job_match", subject_id=match.id,
           organization_id=match.organization_id, profile_id=match.profile_id,
           detail={"approval_id": str(approval.id), "job_id": match.job_id})
+    # Control Center output: the agent's submission, on its own line, never a person's.
+    from app.ops.events import submitted_by_agent
+
+    submitted_by_agent(db, match)
     db.commit()
     return match
 
