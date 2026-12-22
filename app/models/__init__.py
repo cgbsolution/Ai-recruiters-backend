@@ -53,6 +53,14 @@ from app.models.talent import (
     TalentSettings,
     Touch,
 )
+from app.models.ops import (
+    Client,
+    JobOps,
+    RecruiterProfile,
+    WorkAssignment,
+    WorkEvent,
+    WorkPlanBlock,
+)
 
 # File cleanup when a talent-pool profile is deleted by any path (needs the models above).
 import app.talent.retention  # noqa: E402,F401

@@ -48,6 +48,9 @@ class User(Base):
     # switched off when they drop out of AskMira's roster; accounts made here
     # are never switched on or off by a sync, even after signing in from AskMira.
     askmira_managed = Column(Boolean, nullable=False, default=False, server_default=false())
+    # Control Center: may assign positions to people. Admins always can; this
+    # lets a lead who is a recruiter do it without a new role.
+    can_allocate = Column(Boolean, nullable=False, default=False, server_default=false())
 
     # ── Google OAuth2 (per-user, for Google Meet / Calendar integration) ─────
     google_access_token = Column(Text, nullable=True)
