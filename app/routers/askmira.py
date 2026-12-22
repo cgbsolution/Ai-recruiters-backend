@@ -38,7 +38,7 @@ from urllib.parse import urlencode, urlparse
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from jose import JWTError, jwt
 from pydantic import BaseModel, EmailStr, Field, ValidationError
 from sqlalchemy import case, func, or_
@@ -1092,10 +1092,29 @@ def _job_read(job: Job) -> dict:
     }
 
 
-def _open_job(db: Session, org: Organization, user: User, params: dict) -> dict:
-    from app.routers.jobs import _create_token
+def _find_requested_job(db: Session, org: Organization, key: str) -> Optional[Job]:
+    """The job opened earlier for this key, if it still exists (a stale key row
+    whose job is gone is removed, so the key can open a job again)."""
+    asked = (
+        db.query(AskmiraJobRequest)
+        .filter(
+            AskmiraJobRequest.organization_id == org.id,
+            AskmiraJobRequest.request_key == key,
+        )
+        .first()
+    )
+    if asked is None:
+        return None
+    job = db.query(Job).filter(Job.id == asked.job_id).first()
+    if job is None:
+        db.delete(asked)
+        db.flush()
+    return job
+
+
+def _open_job(db: Session, org: Organization, user: User, params: dict, defer=None) -> dict:
     from app.schemas.job import JobCreate, ResponsibilityIn, SkillIn
-    from app.services import job_service
+    from app.services import job_opening
 
     try:
         ask = JobAsk.model_validate(params)
@@ -1109,85 +1128,68 @@ def _open_job(db: Session, org: Organization, user: User, params: dict) -> dict:
     if ask.experience_max < ask.experience_min:
         raise HTTPException(status_code=422, detail="The experience range ends before it starts.")
 
-    asked = (
-        db.query(AskmiraJobRequest)
-        .filter(
-            AskmiraJobRequest.organization_id == org.id,
-            AskmiraJobRequest.request_key == ask.key,
-        )
-        .first()
-    )
-    if asked is not None:
-        job = db.query(Job).filter(Job.id == asked.job_id).first()
-        if job is not None:
-            return {"job": _job_read(job), "existing": True}
-        db.delete(asked)
-        db.flush()
+    existing = _find_requested_job(db, org, ask.key)
+    if existing is not None:
+        return {"job": _job_read(existing), "existing": True}
 
-    # The quota, claimed as the Jobs page claims it: one conditional UPDATE,
-    # committed with the job (job_service.create_job commits), so a failed
-    # create never uses a slot.
-    claimed = (
-        db.query(Organization)
-        .filter(
-            Organization.id == org.id,
-            or_(
-                func.coalesce(Organization.max_jobs, 0) <= 0,
-                func.coalesce(Organization.total_jobs_used, 0) < Organization.max_jobs,
-            ),
+    def remember_key(session: Session, job: Job) -> None:
+        # Written in the job's own transaction: the key and the job exist
+        # together or not at all.
+        session.add(
+            AskmiraJobRequest(
+                organization_id=org.id,
+                request_key=ask.key,
+                job_id=job.id,
+                created_at=_now(),
+                requested_by=user.email,
+            )
         )
-        .update(
-            {Organization.total_jobs_used: func.coalesce(Organization.total_jobs_used, 0) + 1},
-            synchronize_session=False,
-        )
+
+    years = f"{ask.experience_min}-{ask.experience_max} Years"
+    payload = JobCreate(
+        title=ask.title,
+        department=ask.department,
+        location=ask.location,
+        job_type=ask.job_type,
+        emp_type=ask.emp_type,
+        experience_level=years,
+        experience_min=ask.experience_min,
+        experience_max=ask.experience_max,
+        openings=ask.openings,
+        status=JobStatus.open.value,
+        deadline=ask.deadline,
+        skills=[SkillIn(name=s.name, skill=s.name) for s in ask.skills],
+        responsibilities=[ResponsibilityIn(description=r[:2000]) for r in ask.responsibilities],
     )
-    if not claimed:
-        db.rollback()
-        db.refresh(org)
+    # Quota, job, token, this key, JD metadata and the Talent Agent hook — the
+    # same steps as the Jobs page (app.services.job_opening), so a job opened
+    # from AskMira is matched like one opened by hand.
+    try:
+        opened = job_opening.open_job(
+            db, payload, org_id=org.id, source="askmira", actor=f"user:{user.id}",
+            key=ask.key, link=remember_key, defer=defer,
+        )
+    except job_opening.JobQuotaExhausted as full:
         raise HTTPException(
             status_code=409,
             detail=(
-                f"The interview tool's plan for {org.name} allows {org.max_jobs} job openings and "
-                f"all {org.total_jobs_used or 0} are used. Upgrade the plan or close a job, "
+                f"The interview tool's plan for {org.name} allows {full.limit} job openings and "
+                f"all {full.used} are used. Upgrade the plan or close a job, "
                 "then try again."
             ),
         )
-    years = f"{ask.experience_min}-{ask.experience_max} Years"
-    job = job_service.create_job(
-        db,
-        JobCreate(
-            title=ask.title,
-            department=ask.department,
-            location=ask.location,
-            job_type=ask.job_type,
-            emp_type=ask.emp_type,
-            experience_level=years,
-            experience_min=ask.experience_min,
-            experience_max=ask.experience_max,
-            openings=ask.openings,
-            status=JobStatus.open.value,
-            deadline=ask.deadline,
-            skills=[SkillIn(name=s.name, skill=s.name) for s in ask.skills],
-            responsibilities=[ResponsibilityIn(description=r[:2000]) for r in ask.responsibilities],
-        ),
-        org_id=org.id,
-    )
-    db.add(
-        AskmiraJobRequest(
-            organization_id=org.id,
-            request_key=ask.key,
-            job_id=job.id,
-            created_at=_now(),
-            requested_by=user.email,
-        )
-    )
-    db.commit()
-    _create_token(db, job.id)
+    except IntegrityError:
+        # The same key asked twice at once: the other request opened it.
+        existing = _find_requested_job(db, org, ask.key)
+        if existing is None:
+            raise
+        return {"job": _job_read(existing), "existing": True}
+    job = opened.job
     logger.info("[AskMira] job %s opened for org %s by %s (%s)", job.id, org.id, user.email, ask.key)
     return {"job": _job_read(job), "existing": False}
 
 
-def _withdraw_job(db: Session, org: Organization, user: User, params: dict) -> dict:
+def _withdraw_job(db: Session, org: Organization, user: User, params: dict, defer=None) -> dict:
     from app.services import job_service
 
     key = str(params.get("key") or "")
@@ -1231,7 +1233,7 @@ def _withdraw_job(db: Session, org: Organization, user: User, params: dict) -> d
 _ACTIONS = {"job.open": _open_job, "job.withdraw": _withdraw_job}
 
 
-def _carry_out(question: QueryIn, claims: dict) -> dict:
+def _carry_out(question: QueryIn, claims: dict, defer=None) -> dict:
     action = _ACTIONS.get(question.kind)
     if action is None:
         raise HTTPException(status_code=422, detail="Unknown action.")
@@ -1250,13 +1252,13 @@ def _carry_out(question: QueryIn, claims: dict) -> dict:
                 status_code=403, detail="Your organization's account here is suspended."
             )
         user = _actor_here(db, org, question.actor)
-        return {"kind": question.kind, **action(db, org, user, question.params or {})}
+        return {"kind": question.kind, **action(db, org, user, question.params or {}, defer)}
     finally:
         db.close()
 
 
 @integration_router.post("/act")
-async def act(request: Request):
+async def act(request: Request, background_tasks: BackgroundTasks):
     claims, body = await _provision_claims(request, use="act")
     try:
         question = QueryIn.model_validate_json(body)
@@ -1264,7 +1266,8 @@ async def act(request: Request):
         raise HTTPException(status_code=422, detail=exc.errors()[0].get("msg", "Invalid body"))
     if question.tenant_id != claims.get("sub"):
         raise HTTPException(status_code=401, detail="The assertion is for another workspace.")
-    return await run_in_threadpool(_carry_out, question, claims)
+    # Work after a job is opened (JD metadata, matching) runs after the reply.
+    return await run_in_threadpool(_carry_out, question, claims, background_tasks.add_task)
 
 
 # ── Sign-in from AskMira ─────────────────────────────────────────────────────

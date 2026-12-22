@@ -127,6 +127,15 @@ class Settings(BaseSettings):
     GOOGLE_CLIENT_SECRET: str = ""
     GOOGLE_REDIRECT_URI: str = "http://localhost:8000/auth/google/callback"
 
+    # ── Mailbox connections (Operations Control Center email intake) ────────
+    # 32 random bytes, base64, encrypting OAuth refresh tokens at rest
+    # (app.services.token_crypto). Without it no mailbox can be connected.
+    # Generate: python -m app.services.token_crypto new-key
+    MAILBOX_TOKEN_KEY: str = ""
+    # Previous keys, comma-separated: values written under them still decrypt
+    # after a rotation until token_crypto.reencrypt() rewrites them.
+    MAILBOX_TOKEN_KEYS_OLD: str = ""
+
     # ── Live Observer (P2P WebRTC) ──────────────────────────────────────────
     # Public frontend base used to build observer share links sent in emails.
     OBSERVER_LINK_BASE_URL: str = "http://localhost:3000"

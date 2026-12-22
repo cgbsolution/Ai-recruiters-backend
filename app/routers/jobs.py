@@ -1,15 +1,14 @@
-import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
-from sqlalchemy import func, extract, cast, Date, or_
+from sqlalchemy import extract, cast, Date
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import get_db, SessionLocal
+from app.database import get_db
 from app.models.interview import InterviewSession, InterviewToken, MeetingSlot
 from app.auth import get_current_user, get_org_id
 from app.authz import authorize_job
@@ -28,7 +27,7 @@ from app.schemas.interview import (
 from app.refs import JobId
 from app.talent import hooks as talent_hooks
 from app.schemas.job import AddMatchedCandidatesRequest, JobCreate, JobListItem, JobRead, JobUpdate
-from app.services import job_service
+from app.services import job_opening, job_service
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
@@ -235,16 +234,6 @@ def _get_active_token(db: Session, job_id: int) -> str | None:
     return tok.token if tok else None
 
 
-def _create_token(db: Session, job_id: int) -> str:
-    """Create a new interview token for a job and return the token string."""
-    token_str = uuid.uuid4().hex
-    tok = InterviewToken(job_id=job_id, token=token_str, is_active=True)
-    db.add(tok)
-    db.commit()
-    db.refresh(tok)
-    return tok.token
-
-
 @router.get("/", response_model=List[JobListItem])
 def list_jobs(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     from app.models.candidate import Candidate
@@ -310,22 +299,8 @@ def list_jobs(db: Session = Depends(get_db), user: User = Depends(get_current_us
 
 
 def _bg_build_job_metadata(job_id: int):
-    """Background task: extract JD metadata using Claude (non-blocking)."""
-    async def _run():
-        db = SessionLocal()
-        try:
-            from app.services.jd_metadata_service import build_job_metadata
-            await build_job_metadata(db, job_id)
-            logger.info("JD metadata built for job %s", job_id)
-        except Exception:
-            logger.warning("Failed to build JD metadata for job %s", job_id, exc_info=True)
-        finally:
-            db.close()
-    try:
-        loop = asyncio.get_event_loop()
-        loop.create_task(_run())
-    except RuntimeError:
-        asyncio.run(_run())
+    """Background task: extract JD metadata (see job_opening.build_metadata)."""
+    job_opening.build_metadata(job_id)
 
 
 @router.get("/can-create")
@@ -347,45 +322,25 @@ def can_create_job(db: Session = Depends(get_db), user: User = Depends(get_curre
 
 @router.post("/", response_model=JobRead, status_code=status.HTTP_201_CREATED)
 def create_job(payload: JobCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    from app.models.job import Job as JobModel
     org_id = get_org_id(user)
     # Validate code editor permission
     ce = getattr(payload, "interview_settings", None)
     if ce and getattr(ce, "code_editor_required", False):
         _check_code_editor_permission(db, user, True)
-    # Enforce org job quota using lifetime counter. Check and increment in ONE
-    # conditional UPDATE (max_jobs 0 = unlimited): its row lock serializes
-    # concurrent creates, which could all pass a stale read before. It is not
-    # committed here — job_service.create_job commits it together with the job,
-    # so a failed create never consumes quota.
-    if org_id is not None:
-        claimed = (
-            db.query(Organization)
-            .filter(
-                Organization.id == org_id,
-                or_(
-                    func.coalesce(Organization.max_jobs, 0) <= 0,
-                    func.coalesce(Organization.total_jobs_used, 0) < Organization.max_jobs,
-                ),
-            )
-            .update(
-                {Organization.total_jobs_used: func.coalesce(Organization.total_jobs_used, 0) + 1},
-                synchronize_session=False,
-            )
+    # Quota, job, interview token, JD metadata and the Talent Agent hook: the
+    # same steps for every way a job is opened (app.services.job_opening).
+    try:
+        opened = job_opening.open_job(
+            db, payload, org_id=org_id, source="manual", actor=f"user:{user.id}",
+            defer=background_tasks.add_task,
         )
-        if not claimed:
-            raise HTTPException(
-                status_code=403,
-                detail="You have exceeded the job limit. Please upgrade your plan.",
-            )
-    job = job_service.create_job(db, payload, org_id=org_id)
-    # Auto-generate a unique interview token for this job
-    token_str = _create_token(db, job.id)
-    # Extract JD metadata in background
-    background_tasks.add_task(_bg_build_job_metadata, job.id)
-    background_tasks.add_task(talent_hooks.job_changed, job.id)  # Talent Agent Loop B (if switched on)
-    result = JobRead.model_validate(job)
-    return result.model_copy(update={"interview_token": token_str})
+    except job_opening.JobQuotaExhausted:
+        raise HTTPException(
+            status_code=403,
+            detail="You have exceeded the job limit. Please upgrade your plan.",
+        )
+    result = JobRead.model_validate(opened.job)
+    return result.model_copy(update={"interview_token": opened.interview_token})
 
 
 @router.get("/{job_id}", response_model=JobRead)
@@ -412,9 +367,8 @@ def update_job(job_id: JobId, payload: JobUpdate, background_tasks: BackgroundTa
     job = job_service.update_job(db, job_id, payload)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    # Re-extract JD metadata in background
-    background_tasks.add_task(_bg_build_job_metadata, job.id)
-    background_tasks.add_task(talent_hooks.job_changed, job.id)  # Talent Agent Loop B (if switched on)
+    # Re-extract JD metadata, then Talent Agent Loop B (if switched on)
+    job_opening.after_job_saved(job.id, defer=background_tasks.add_task)
     result = JobRead.model_validate(job)
     return result.model_copy(update={"interview_token": _get_active_token(db, job_id)})
 

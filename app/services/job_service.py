@@ -83,7 +83,10 @@ def get_job_by_id(db: Session, job_id: int) -> Optional[Job]:
     return db.query(Job).filter(Job.id == job_id).first()
 
 
-def create_job(db: Session, data: JobCreate, org_id: Optional[int] = None) -> Job:
+def create_job(db: Session, data: JobCreate, org_id: Optional[int] = None, *, commit: bool = True) -> Job:
+    """Insert the job and its children. commit=False leaves it flushed in the
+    caller's transaction (app.services.job_opening commits the job together
+    with its quota claim, interview token and the caller's own record)."""
     job = Job(
         title=data.title,
         department=data.department,
@@ -108,6 +111,9 @@ def create_job(db: Session, data: JobCreate, org_id: Optional[int] = None) -> Jo
     db.add(job)
     db.flush()
     _insert_children(db, job, data)
+    if not commit:
+        db.flush()
+        return job
     db.commit()
     db.refresh(job)
     return job

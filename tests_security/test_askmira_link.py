@@ -726,6 +726,151 @@ def test_a_job_is_opened_once_per_key_as_an_admin_here(client):
     db.close()
 
 
+@pytest.fixture
+def matching_on(monkeypatch):
+    """The Talent Agent on, with matching events captured instead of sent.
+    Returns (events, switch_on) — switch_on(org_id) turns Loop B on for an org."""
+    from app.agent import client as agent_client
+    from app.talent.config import talent_config
+    from app.talent.settings import get_or_create_settings
+
+    monkeypatch.setattr(talent_config, "TALENT_AGENT_ENABLED", True)
+    captured = []
+    agent_client.set_sink(lambda name, data: captured.append((name, data)))
+
+    def switch_on(org_id):
+        with SessionLocal() as db:
+            get_or_create_settings(db, org_id).flags = {"match": True}
+            db.commit()
+
+    yield captured, switch_on
+    agent_client.set_sink(None)
+
+
+def test_a_job_opened_from_askmira_is_matched_like_one_opened_by_hand(client, matching_on):
+    """Phase 0 acceptance: /act job.open used to stop after the interview token,
+    so Loop B never heard of the job. It now goes through job_opening.open_job."""
+    from app.auth import create_access_token
+    from app.models.interview import InterviewToken
+    from app.models.job import Job
+    from app.models.job_metadata import JobMetadata
+    from app.models.talent import AuditLog
+
+    events, switch_on = matching_on
+    tenant, org_id, email = _act_org(client, "act-match")
+    switch_on(org_id)
+
+    opened = _act(client, tenant, "job.open", _role(1), email=email)
+    assert opened.status_code == 200, opened.text
+    # Sessions in `with` blocks: a failed assertion must not leave one open
+    # (the session teardown's drop_all would wait on its locks forever).
+    with SessionLocal() as db:
+        by_askmira = db.query(Job).filter(Job.organization_id == org_id).one()
+        admin = db.query(User).filter(func.lower(User.email) == email).one()
+        headers = {"Authorization": f"Bearer {create_access_token(admin.id, admin.role.value, org_id)}"}
+        assert ("talent/job.updated", {"job_id": by_askmira.id}) in events
+        # The same follow-up work as the Jobs page: JD metadata and an interview token.
+        assert db.query(JobMetadata).filter(JobMetadata.job_id == by_askmira.id).count() == 1
+        assert db.query(InterviewToken).filter(InterviewToken.job_id == by_askmira.id,
+                                               InterviewToken.is_active.is_(True)).count() == 1
+        opened_row = db.query(AuditLog).filter(AuditLog.action == "job.opened",
+                                               AuditLog.subject_id == str(by_askmira.id)).one()
+        assert opened_row.detail == {"source": "askmira", "key": "PO-1:1"}
+
+    # The same key again opens nothing and asks for no second match run.
+    events.clear()
+    assert _act(client, tenant, "job.open", _role(1), email=email).json()["existing"] is True
+    assert events == []
+
+    by_hand = client.post("/jobs/", headers=headers, json={
+        "title": "Developer (by hand)", "department": "Delivery", "location": "Pune",
+        "job_type": "Full Time", "status": "Open",
+    })
+    assert by_hand.status_code == 201, by_hand.text
+    with SessionLocal() as db:
+        hand_job = db.query(Job).filter(Job.organization_id == org_id, Job.id != by_askmira.id).one()
+        assert ("talent/job.updated", {"job_id": hand_job.id}) in events
+        assert by_hand.json()["interview_token"]
+        assert db.query(AuditLog).filter(AuditLog.action == "job.opened",
+                                         AuditLog.subject_id == str(hand_job.id)).one().detail["source"] == "manual"
+
+
+def test_every_way_of_opening_a_job_goes_through_open_job(client, matching_on, monkeypatch):
+    from app.auth import create_access_token
+    from app.services import job_opening
+
+    tenant, org_id, email = _act_org(client, "act-oneway")
+    sources = []
+    real = job_opening.open_job
+
+    def spy(*args, **kwargs):
+        sources.append(kwargs["source"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(job_opening, "open_job", spy)
+    assert _act(client, tenant, "job.open", _role(1), email=email).status_code == 200
+    with SessionLocal() as db:
+        admin = db.query(User).filter(func.lower(User.email) == email).one()
+        headers = {"Authorization": f"Bearer {create_access_token(admin.id, admin.role.value, org_id)}"}
+    made = client.post("/jobs/", headers=headers, json={
+        "title": "Analyst", "department": "Ops", "location": "Pune", "job_type": "Full Time"})
+    assert made.status_code == 201, made.text
+    assert sources == ["askmira", "manual"]
+
+
+def test_a_job_and_its_key_are_written_together_or_not_at_all(client, monkeypatch):
+    """A failure after the job row is inserted (here: writing the caller's
+    record) leaves no job, no token, no audit row and no used quota slot."""
+    from app.models.interview import InterviewToken
+    from app.models.job import Job
+    from app.models.talent import AuditLog
+    from app.schemas.job import JobCreate
+    from app.services import job_opening
+
+    _, org_id, _ = _act_org(client, "act-atomic", max_jobs=3)
+
+    def broken_link(session, job):
+        raise RuntimeError("caller's record could not be written")
+
+    with SessionLocal() as db, pytest.raises(RuntimeError):
+        job_opening.open_job(
+            db, JobCreate(title="Atomic", department="Ops", location="Pune", job_type="Full Time"),
+            org_id=org_id, source="manual", actor="system", link=broken_link,
+        )
+    with SessionLocal() as db:
+        assert db.query(Job).filter(Job.organization_id == org_id).count() == 0
+        assert db.query(InterviewToken).join(Job, Job.id == InterviewToken.job_id).filter(
+            Job.organization_id == org_id).count() == 0
+        assert db.query(AuditLog).filter(AuditLog.action == "job.opened",
+                                         AuditLog.organization_id == org_id).count() == 0
+        assert db.query(Organization).filter(Organization.id == org_id).one().total_jobs_used == 0
+
+
+def test_the_same_key_asked_twice_at_once_opens_one_job(client, monkeypatch):
+    """Two requests with one key both pass the "already opened?" check; the
+    second's key row collides with the first's, so its whole transaction (job,
+    token, quota slot) rolls back and it answers with the first job."""
+    from app.models.job import Job
+    from app.routers import askmira
+
+    tenant, org_id, email = _act_org(client, "act-race", max_jobs=5)
+    assert _act(client, tenant, "job.open", _role(1), email=email).status_code == 200
+    real = askmira._find_requested_job
+    calls = []
+
+    def blind_first(db, org, key):
+        calls.append(key)
+        return None if len(calls) == 1 else real(db, org, key)
+
+    monkeypatch.setattr(askmira, "_find_requested_job", blind_first)
+    again = _act(client, tenant, "job.open", _role(1), email=email)
+    assert again.status_code == 200, again.text
+    assert again.json()["existing"] is True and len(calls) == 2
+    with SessionLocal() as db:
+        assert db.query(Job).filter(Job.organization_id == org_id).count() == 1
+        assert db.query(Organization).filter(Organization.id == org_id).one().total_jobs_used == 1
+
+
 def test_an_action_needs_an_act_token_used_once_by_someone_who_hires_here(client):
     tenant, _, email = _act_org(client, "act-guard")
     # A read token never writes.

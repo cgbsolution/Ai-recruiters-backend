@@ -37,6 +37,9 @@ httpx>=0.27.0
 # ── Authentication ─────────────────────────────────────────────────────────
 python-jose[cryptography]>=3.3.0
 bcrypt>=4.0.0
+# AES-GCM for OAuth tokens at rest (app.services.token_crypto); already
+# installed by python-jose[cryptography], listed because it is used directly.
+cryptography>=42.0.0
 
 # ── Google OAuth2 / Calendar API (Google Meet integration) ─────────────────
 google-auth-oauthlib>=1.2.0
