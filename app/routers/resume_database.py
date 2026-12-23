@@ -1111,6 +1111,88 @@ def set_pipeline_status(
     return {"id": meta.id, "pipeline_status": meta.pipeline_status}
 
 
+# ── Profiles not on any job (Candidates page: the master list) ──────────────
+
+@router.get(
+    "/not-on-a-job",
+    summary="Resume profiles not yet on any of the organization's jobs",
+    description=(
+        "The Candidates page lists everyone: people on a job (from /candidates) and, "
+        "from here, every parsed resume whose email matches no candidate on any of the "
+        "organization's jobs (case-insensitive). One profile per email, the newest "
+        "resume. `search` matches name, email, designation, skills and location."
+    ),
+)
+def list_profiles_not_on_a_job(
+    search: Optional[str] = Query(None, max_length=200),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(30, ge=1, le=100),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    import sqlalchemy as sa
+    from app.models.candidate import Candidate
+    from app.models.job import Job
+
+    _check_resume_db_permission(user, db)
+    org_id = get_org_id(user)
+
+    on_a_job = (
+        sa.select(Candidate.id)
+        .join(Job, Job.id == Candidate.job_id)
+        .where(Job.organization_id == ResumeMetadata.organization_id,
+               func.lower(Candidate.email) == func.lower(ResumeMetadata.candidate_email))
+        .correlate(ResumeMetadata)
+        .exists()
+    )
+    q = db.query(ResumeMetadata).filter(
+        _NOT_UNPARSED_PLACEHOLDER,
+        ResumeMetadata.parsing_status.in_(["completed", "processing"]),
+        ~on_a_job,
+    )
+    if org_id is not None:
+        q = q.filter(ResumeMetadata.organization_id == org_id)
+    else:
+        q = q.filter(ResumeMetadata.organization_id.isnot(None))
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        q = q.filter(or_(
+            ResumeMetadata.candidate_name.ilike(term),
+            ResumeMetadata.candidate_email.ilike(term),
+            ResumeMetadata.current_designation.ilike(term),
+            ResumeMetadata.skills.ilike(term),
+            ResumeMetadata.location.ilike(term),
+        ))
+
+    # One profile per person: the newest resume for each email.
+    newest = (q.with_entities(func.max(ResumeMetadata.id).label("id"))
+              .group_by(ResumeMetadata.organization_id, func.lower(ResumeMetadata.candidate_email))
+              .subquery())
+    total = db.query(func.count()).select_from(newest).scalar() or 0
+    rows = (db.query(ResumeMetadata)
+            .filter(ResumeMetadata.id.in_(sa.select(newest.c.id)))
+            .order_by(ResumeMetadata.created_at.desc(), ResumeMetadata.id.desc())
+            .offset((page - 1) * page_size).limit(page_size).all())
+
+    def out(m: ResumeMetadata) -> dict:
+        skills = _parse_json(m.skills)
+        return {
+            "id": m.id,
+            "name": m.candidate_name,
+            "email": m.candidate_email,
+            "phone": m.phone,
+            "designation": m.current_designation,
+            "company": m.current_company,
+            "experience_years": m.experience_years,
+            "location": m.location,
+            "skills": skills[:6] if isinstance(skills, list) else [],
+            "resume_file_url": sign_media_url(m.resume_file_path),
+            "added_at": m.created_at.isoformat() if m.created_at else None,
+        }
+
+    return {"items": [out(m) for m in rows], "total": total, "page": page, "page_size": page_size}
+
+
 # ── Single Resume Detail ─────────────────────────────────────────────────────
 
 @router.get(
