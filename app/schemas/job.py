@@ -68,6 +68,9 @@ class JobCreate(BaseModel):
     questions: List[QuestionIn] = []
     allow_to_contact: bool = False
     upload_jd: Optional[str] = ""
+    # The company this opening is for (app.ops.job_client). On update, leaving
+    # it out keeps the current client; null removes it.
+    client_id: Optional[int] = None
 
 
 class JobUpdate(JobCreate):
@@ -160,6 +163,10 @@ class JobRead(BaseModel):
     questions: List[QuestionOut] = []
     interview_token: Optional[str] = None
     summary: Optional[str] = None
+    client_id: Optional[int] = None
+    client_name: Optional[str] = None
+    # True when the caller may not replace or remove the client already set.
+    client_locked: bool = False
     model_config = {"from_attributes": True}
 
     @computed_field

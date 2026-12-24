@@ -24,6 +24,7 @@ from app.schemas.interview import (
     MeetingSlotCreate,
     MeetingSlotRead,
 )
+from app.ops import job_client
 from app.refs import JobId
 from app.talent import hooks as talent_hooks
 from app.schemas.job import AddMatchedCandidatesRequest, JobCreate, JobListItem, JobRead, JobUpdate
@@ -320,6 +321,11 @@ def can_create_job(db: Session = Depends(get_db), user: User = Depends(get_curre
     return {"allowed": True}
 
 
+@router.get("/clients", summary="Active clients to pick from when opening a job")
+def list_client_options(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return job_client.options(db, get_org_id(user))
+
+
 @router.post("/", response_model=JobRead, status_code=status.HTTP_201_CREATED)
 def create_job(payload: JobCreate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     org_id = get_org_id(user)
@@ -333,6 +339,8 @@ def create_job(payload: JobCreate, background_tasks: BackgroundTasks, db: Sessio
         opened = job_opening.open_job(
             db, payload, org_id=org_id, source="manual", actor=f"user:{user.id}",
             defer=background_tasks.add_task,
+            # Same transaction: a job is never saved without the client picked for it.
+            link=lambda s, job: job_client.set_client(s, job, payload.client_id, user),
         )
     except job_opening.JobQuotaExhausted:
         raise HTTPException(
@@ -340,7 +348,8 @@ def create_job(payload: JobCreate, background_tasks: BackgroundTasks, db: Sessio
             detail="You have exceeded the job limit. Please upgrade your plan.",
         )
     result = JobRead.model_validate(opened.job)
-    return result.model_copy(update={"interview_token": opened.interview_token})
+    return result.model_copy(update={"interview_token": opened.interview_token,
+                                     **job_client.describe(db, opened.job, user)})
 
 
 @router.get("/{job_id}", response_model=JobRead)
@@ -354,23 +363,28 @@ def get_job(job_id: JobId, db: Session = Depends(get_db), user: User = Depends(g
     return result.model_copy(update={
         "interview_token": _get_active_token(db, job_id),
         "summary": summary,
+        **job_client.describe(db, job, user),
     })
 
 
 @router.put("/{job_id}", response_model=JobRead)
 def update_job(job_id: JobId, payload: JobUpdate, background_tasks: BackgroundTasks, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    _get_job_with_org_check(db, job_id, user)
+    existing = _get_job_with_org_check(db, job_id, user)
     # Validate code editor permission on update
     ce = getattr(payload, "interview_settings", None)
     if ce and getattr(ce, "code_editor_required", False):
         _check_code_editor_permission(db, user, True)
+    # Committed together with the job by update_job.
+    if "client_id" in payload.model_fields_set:
+        job_client.set_client(db, existing, payload.client_id, user)
     job = job_service.update_job(db, job_id, payload)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     # Re-extract JD metadata, then Talent Agent Loop B (if switched on)
     job_opening.after_job_saved(job.id, defer=background_tasks.add_task)
     result = JobRead.model_validate(job)
-    return result.model_copy(update={"interview_token": _get_active_token(db, job_id)})
+    return result.model_copy(update={"interview_token": _get_active_token(db, job_id),
+                                     **job_client.describe(db, job, user)})
 
 
 @router.patch(
@@ -404,7 +418,8 @@ def change_job_status(
     if job.status == JobStatus.open:
         background_tasks.add_task(talent_hooks.job_changed, job.id)  # Talent Agent Loop B (if switched on)
     result = JobRead.model_validate(job)
-    return result.model_copy(update={"interview_token": _get_active_token(db, job_id)})
+    return result.model_copy(update={"interview_token": _get_active_token(db, job_id),
+                                     **job_client.describe(db, job, user)})
 
 
 @router.delete(
