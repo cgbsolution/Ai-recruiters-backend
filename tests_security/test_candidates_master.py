@@ -107,6 +107,36 @@ def test_recruiters_see_it_too(client, pool):
     assert _list(client, pool.h_rec_p)["total"] == 3
 
 
+def test_permissions_recruiters_view_but_only_admins_write(client, pool):
+    def perms(headers):
+        resp = client.get("/resume-database/permissions", headers=headers)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    assert perms(pool.h_admin_p) == {"allowed": True, "can_view": True}
+    assert perms(pool.h_rec_p) == {"allowed": False, "can_view": True}
+    assert perms(pool.h_admin_r) == {"allowed": False, "can_view": False}  # not enabled for the org
+
+
+def test_recruiter_browses_and_adds_to_a_job_but_cannot_delete(client, pool):
+    found = client.get("/resume-database/search", headers=pool.h_rec_p)
+    assert found.status_code == 200 and pool.cross in {i["id"] for i in found.json()["items"]}
+    assert client.get(f"/resume-database/{pool.cross}", headers=pool.h_rec_p).status_code == 200
+    assert client.delete(f"/resume-database/{pool.cross}", headers=pool.h_rec_p).status_code == 403
+
+    # A person of their own, so the counts in the other tests stay as they are.
+    email = f"recadd.{pool.tag}@mail.co"
+    with SessionLocal() as db:
+        db.add(ResumeMetadata(organization_id=pool.org_p, candidate_email=email, candidate_name="Rec Add",
+                              parsing_status="completed"))
+        db.commit()
+    resp = client.post(f"/jobs/{pool.job_p_ref}/add-matched-candidates", headers=pool.h_rec_p,
+                       json={"candidate_emails": [email]})
+    assert resp.status_code == 200 and resp.json()["added"] == 1, resp.text
+    listed = client.get("/candidates/", headers=pool.h_rec_p)
+    assert listed.status_code == 200 and email in {c["email"] for c in listed.json()}
+
+
 def test_search_and_pages(client, pool):
     found = _list(client, pool.h_admin_p, search="java")
     assert [i["id"] for i in found["items"]] == [pool.free1] and found["total"] == 1

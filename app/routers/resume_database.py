@@ -645,13 +645,16 @@ def get_resume_db_permissions(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """Check if the current user has resume database write access."""
+    """What the current user may do with the resume database.
+
+    `can_view`: browse it and add people from it to a job (everyone in an
+    organization that has it, recruiters included). `allowed`: upload, edit and
+    delete (admins only)."""
     if user.role == UserRole.super_admin:
-        return {"allowed": True}
-    if user.role != UserRole.admin or not user.organization_id:
-        return {"allowed": False}
+        return {"allowed": True, "can_view": True}
     org = db.query(Organization).filter(Organization.id == user.organization_id).first()
-    return {"allowed": bool(org and org.allow_resume_database)}
+    enabled = bool(org and org.allow_resume_database)
+    return {"allowed": enabled and user.role == UserRole.admin, "can_view": enabled}
 
 
 @router.post(
