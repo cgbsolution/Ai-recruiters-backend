@@ -1,6 +1,7 @@
 """Every Inngest function the Talent Agent serves."""
 
 from app.agent.cv_backfill import cv_backfill
+from app.agent.intake_sync import intake_sync
 from app.agent.interview_conduct import interview_conduct, interview_prepare
 from app.agent.interview_reminders import interview_reminders
 from app.agent.interview_schedule import interview_schedule
@@ -40,6 +41,8 @@ FUNCTIONS = [
     shortlist_build,
     # Phase 5 — live voice (behind its switch)
     live_voice_sync,
+    # Control Center: client requirements from email
+    intake_sync,
     # Retention
     retention_sweep,
     # Health: lets the app warn when the worker isn't running

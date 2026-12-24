@@ -897,13 +897,21 @@ def google_connect(user: User = Depends(get_current_user)):
 
 
 @router.get("/google/callback")
-def google_callback(code: str, state: str, db: Session = Depends(get_db)):
+def google_callback(state: str, code: Optional[str] = None, db: Session = Depends(get_db)):
     """
     Google redirects here after user authorizes.
     Exchanges the code for tokens, stores them on the user, and returns
     an HTML page that notifies the opener window and closes itself.
     """
+    from app.ops import intake
+    from app.routers.ops_intake import callback_page
     from app.services.google_calendar_service import exchange_code_for_tokens
+
+    # The same registered address also ends a mailbox consent (email intake).
+    if intake.read_state(state) is not None:
+        return callback_page(code, state)
+    if not code:
+        raise HTTPException(status_code=400, detail="Google sign-in was cancelled.")
 
     # Verify state: only a google_oauth_state token, each usable once
     user_id = _consume_google_oauth_state(state)

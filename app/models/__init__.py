@@ -61,6 +61,7 @@ from app.models.ops import (
     WorkEvent,
     WorkPlanBlock,
 )
+from app.models.intake import IntakeMessage, IntakeRequirement, Mailbox  # noqa: E402
 
 # File cleanup when a talent-pool profile is deleted by any path (needs the models above).
 import app.talent.retention  # noqa: E402,F401

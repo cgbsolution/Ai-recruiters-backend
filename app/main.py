@@ -46,7 +46,7 @@ if settings.secret_key_is_weak:
 
 from app.database import Base, engine
 from app import media
-from app.routers import ai, askmira, askmira_platform, auth, calendar, candidate_portal, candidates, client_events, credits, file_manager, interview, jobs, observer, ops, organizations, questions, resume_database, secondary_cam, talent_admin, talent_jobs, talent_pipeline, talent_public, tts, uploads
+from app.routers import ai, askmira, askmira_platform, auth, calendar, candidate_portal, candidates, client_events, credits, file_manager, interview, jobs, observer, ops, ops_intake, organizations, questions, resume_database, secondary_cam, talent_admin, talent_jobs, talent_pipeline, talent_public, tts, uploads
 
 import app.models  # noqa: F401 — ensure all models are registered with Base
 import app.services.observer_events  # noqa: F401 — wire SQLAlchemy listeners for the live observer broker
@@ -547,6 +547,7 @@ app.include_router(talent_pipeline.router, prefix="/talent", tags=["Talent Agent
 app.include_router(talent_public.router, prefix="/talent/public", tags=["Talent Agent (candidates)"])
 # Operations Control Center: workboard, allocation and output (app.ops).
 app.include_router(ops.router, prefix="/ops", tags=["Control Center"])
+app.include_router(ops_intake.router, prefix="/ops/intake", tags=["Control Center"])
 from app.talent.config import talent_config as _talent_config  # noqa: E402
 
 if _talent_config.TALENT_SERVE_IN_API:
