@@ -40,7 +40,7 @@ from app.models.ops import (
 )
 from app.models.talent import AuditLog, JobMatch
 from app.models.user import User
-from app.ops import capacity, ranking
+from app.ops import capacity, notify, ranking
 from app.ops.access import OpsCaller, require_allocator
 from app.refs import encode_ref
 from app.talent.audit import audit
@@ -105,9 +105,18 @@ def ensure_job_ops(db: Session, org_id: int, job_ids: Optional[Iterable[int]] = 
     missing = q.all()
     if not missing:
         return 0
+    # A position whose profiles already went to the client starts there.
+    sent = {r[0] for r in db.query(WorkEvent.job_id).filter(
+        WorkEvent.organization_id == org_id, WorkEvent.kind == "submitted",
+        WorkEvent.job_id.in_([m[0] for m in missing])).distinct()}
+
+    def stage_of(job_id: int, status) -> str:
+        first = initial_stage(status)
+        return "submitted" if first == "new" and job_id in sent else first
+
     now = datetime.utcnow()
     _insert_ignore(db, [
-        {"job_id": job_id, "organization_id": org_id, "priority": 2, "board_stage": initial_stage(status),
+        {"job_id": job_id, "organization_id": org_id, "priority": 2, "board_stage": stage_of(job_id, status),
          "board_rank": ranking.rank_for_time(created_at), "version": 1, "created_at": now, "updated_at": now}
         for job_id, status, created_at in missing
     ])
@@ -182,6 +191,13 @@ def cards(db: Session, caller: OpsCaller, job_ids: Optional[Iterable[int]] = Non
         .group_by(WorkEvent.job_id).all()
     )
 
+    # Everything ever submitted, the Talent Agent's included.
+    submitted_total = dict(
+        db.query(WorkEvent.job_id, sa.func.count())
+        .filter(WorkEvent.organization_id == org, WorkEvent.job_id.in_(ids), WorkEvent.kind == "submitted")
+        .group_by(WorkEvent.job_id).all()
+    )
+
     by_job: Dict[int, List[WorkAssignment]] = {}
     for a in assignments:
         by_job.setdefault(a.job_id, []).append(a)
@@ -211,6 +227,7 @@ def cards(db: Session, caller: OpsCaller, job_ids: Optional[Iterable[int]] = Non
             "owner": _person(owner, names) if owner else None,
             "support": [_person(a, names) for a in held if a.role == "support"],
             "submitted_this_week": int(submitted.get(job.id, 0)),
+            "submitted_total": int(submitted_total.get(job.id, 0)),
             "target": owner.target_submissions if owner else None,
             "can_edit": caller.can_allocate or (owner is not None and owner.user_id == caller.user_id),
             "updated_at": iso(ops.updated_at),
@@ -444,6 +461,7 @@ def assign(db: Session, caller: OpsCaller, job_id: int, *, user_id: int, role: s
     active = db.query(WorkAssignment).filter(WorkAssignment.job_id == job_id,
                                              WorkAssignment.status == "active").all()
     mine = next((a for a in active if a.user_id == user_id), None)
+    old_role = mine.role if mine is not None else None
     if mine is None and person.over_capacity and not confirm_over_capacity:
         db.rollback()
         hours = lambda m: round(m / 60, 1)  # noqa: E731
@@ -490,6 +508,9 @@ def assign(db: Session, caller: OpsCaller, job_id: int, *, user_id: int, role: s
           organization_id=caller.org_id,
           detail={"user_id": user_id, "role": role, "target": target, "replaced_user_id": released_from,
                   "over_capacity": bool(person.over_capacity and mine is None)})
+    if mine is None or role != old_role:  # not for a changed weekly target
+        notify.position_assigned(db, org_id=caller.org_id, job_id=job_id, user_id=user_id, role=role,
+                                 by=caller.user, target=target)
     return _done(db, caller, job_id)
 
 

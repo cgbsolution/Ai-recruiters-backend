@@ -2253,7 +2253,9 @@ Return ONLY valid JSON:
         _mark_candidate_interview_completed(
             db, session, reason="Evaluation generated",
         )
-        candidate.candidate_stage = "AI Round"
+        # Scoring must not pull back someone already sent to the client or beyond.
+        if candidate.candidate_stage not in ("Client Submission", "Panel Round", "Offer-Made"):
+            candidate.candidate_stage = "AI Round"
 
     db.commit()
     db.refresh(evaluation)

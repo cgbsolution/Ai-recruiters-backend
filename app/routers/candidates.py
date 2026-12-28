@@ -589,7 +589,7 @@ def check_duplicate(
         "Return candidates with optional filters. Deduplicates by email.\n\n"
         "- `status`: Applied | Interview | Offered | Selected | Hired | Rejected\n"
         "- `job_id`: filter by opening\n"
-        "- `stage`: Candidates | AI Round | Panel Round | Offer-Made | Rejected"
+        "- `stage`: Candidates | AI Round | Client Submission | Panel Round | Offer-Made | Rejected"
     ),
 )
 def list_candidates(
@@ -2097,7 +2097,7 @@ def retake_interview(
     "/{candidate_id}/promote",
     response_model=CandidateRead,
     summary="Promote candidate to a hiring stage",
-    description="Move candidate between stages: `Candidates` → `AI Round` → `Panel Round` → `Offer-Made` / `Rejected`. Also updates `status` to Offered/Rejected when appropriate.",
+    description="Move candidate between stages: `Candidates` → `AI Round` → `Client Submission` → `Panel Round` → `Offer-Made` / `Rejected`. Also updates `status` to Offered/Rejected when appropriate.",
 )
 def promote_candidate(
     candidate_id: CandidateId,
@@ -2106,11 +2106,19 @@ def promote_candidate(
     user: User = Depends(get_current_user),
 ):
     """Move candidate to a new hiring stage."""
-    valid_stages = {"AI Round", "Panel Round", "Offer-Made", "Rejected", "Candidates"}
+    valid_stages = {"AI Round", "Client Submission", "Panel Round", "Offer-Made", "Rejected", "Candidates"}
     if payload.stage not in valid_stages:
         raise HTTPException(status_code=400, detail=f"Invalid stage. Must be one of: {valid_stages}")
 
     candidate = _get_candidate_with_org_check(db, candidate_id, user)
+    if payload.stage == "Client Submission" and candidate.candidate_stage != payload.stage and candidate.job_id:
+        from app.ops.submissions import may_use_stage
+
+        if not may_use_stage(db, user, candidate.job_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Only the position's owner, its supporters and allocators can submit its candidates to the client.",
+            )
 
     candidate.candidate_stage = payload.stage
     if payload.stage == "Offer-Made":

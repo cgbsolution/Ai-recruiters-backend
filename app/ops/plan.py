@@ -31,7 +31,7 @@ from sqlalchemy.orm import Session
 
 from app.models.job import Job
 from app.models.ops import PLAN_ACTIVITIES, Client, JobOps, WorkAssignment, WorkPlanBlock
-from app.ops import capacity
+from app.ops import capacity, notify
 from app.ops.access import OpsCaller, require_allocator
 from app.ops.board import ensure_job_ops, is_owner
 from app.refs import encode_ref
@@ -252,6 +252,8 @@ def move_block(db: Session, caller: OpsCaller, block_id: int, *, work_date: date
             audit(db, actor=caller.actor, action="ops.job.assigned", subject_type="job", subject_id=source.job_id,
                   organization_id=caller.org_id,
                   detail={"user_id": target_user, "role": "support", "target": None, "via": "plan"})
+            notify.position_assigned(db, org_id=caller.org_id, job_id=source.job_id, user_id=target_user,
+                                     role="support", by=caller.user)
 
     same_person_week = target_user == source.user_id and capacity.week_of(b.work_date)[0] == start
     if not same_person_week:

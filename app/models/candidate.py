@@ -55,7 +55,7 @@ class Candidate(Base):
     fit_score_details = Column(Text, nullable=True)           # JSON: detailed breakdown points
 
     # ── Stage Tracking ───────────────────────────────────────────────────────
-    # "Candidates" | "AI Round" | "Panel Round" | "Offer-Made" | "Rejected"
+    # "Candidates" | "AI Round" | "Client Submission" | "Panel Round" | "Offer-Made" | "Rejected"
     candidate_stage = Column(String(50), nullable=True, default="Candidates")
 
     # ── Interview Scheduling ─────────────────────────────────────────────────

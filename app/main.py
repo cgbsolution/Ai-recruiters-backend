@@ -46,7 +46,7 @@ if settings.secret_key_is_weak:
 
 from app.database import Base, engine
 from app import media
-from app.routers import ai, askmira, askmira_platform, auth, calendar, candidate_portal, candidates, client_events, credits, file_manager, interview, jobs, observer, ops, ops_intake, organizations, questions, resume_database, secondary_cam, talent_admin, talent_jobs, talent_pipeline, talent_public, tts, uploads
+from app.routers import ai, askmira, askmira_platform, auth, calendar, candidate_portal, candidates, client_events, credits, file_manager, interview, jobs, notifications, observer, ops, ops_intake, organizations, questions, resume_database, secondary_cam, talent_admin, talent_jobs, talent_pipeline, talent_public, tts, uploads
 
 import app.models  # noqa: F401 — ensure all models are registered with Base
 import app.services.observer_events  # noqa: F401 — wire SQLAlchemy listeners for the live observer broker
@@ -269,7 +269,7 @@ Full-stack recruitment platform with AI-powered features including a live AI Ava
 | **Candidates** | Add manually or upload resumes (PDF/DOCX) with parallel auto-parsing (Haiku) and instant fit-score computation |
 | **AI Tools** | Generate JDs, interview questions, evaluate answers, parse resumes, compute fit scores |
 | **Scheduling** | Schedule interviews with email (SMTP) + WhatsApp (Meta Business API) notifications |
-| **Pipeline** | Stage progression: Candidates → AI Round → Panel Round → Offer-Made / Rejected |
+| **Pipeline** | Stage progression: Candidates → AI Round → Client Submission → Panel Round → Offer-Made / Rejected |
 | **Evaluation** | Full candidate report with post-interview scores at `GET /candidates/{id}/evaluation` |
 
 ---
@@ -548,6 +548,7 @@ app.include_router(talent_public.router, prefix="/talent/public", tags=["Talent 
 # Operations Control Center: workboard, allocation and output (app.ops).
 app.include_router(ops.router, prefix="/ops", tags=["Control Center"])
 app.include_router(ops_intake.router, prefix="/ops/intake", tags=["Control Center"])
+app.include_router(notifications.router, prefix="/notifications", tags=["Notifications"])
 from app.talent.config import talent_config as _talent_config  # noqa: E402
 
 if _talent_config.TALENT_SERVE_IN_API:

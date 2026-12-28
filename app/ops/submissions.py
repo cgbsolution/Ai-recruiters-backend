@@ -1,13 +1,14 @@
 """
-The "submitted to client" step for candidates a recruiter added by hand.
+The "submitted to client" step.
 
-The hiring pipeline's stages (Candidates, AI Round, Panel Round, Offer-Made,
-Rejected) have no "submitted" step, and only the Talent Agent's matches had
-one (decisions.submit_to_client). Marking a candidate submitted records a
-`submitted` work event credited to the person, once per candidate and job;
-the candidate's stage is not changed.
+Two ways in, one result. "Mark submitted" in the position drawer moves the
+candidate to the Client Submission stage; choosing that stage on the
+Candidates page records the submission (app.ops.events). Either way there is
+one `submitted` work event per candidate and job, credited to the person.
+A candidate already past that stage keeps their stage.
 
-Allowed: allocators, and the position's owner and supporters.
+Allowed: allocators, and the position's owner and supporters. While nobody is
+on the position, anyone in the organization may use the stage.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from app.models.job import Job
 from app.models.ops import WorkAssignment, WorkEvent
 from app.models.user import User
 from app.ops import events
-from app.ops.access import OpsCaller
+from app.ops.access import ADMIN_ROLES, OpsCaller
 from app.ops.board import iso
 from app.refs import encode_ref
 from app.talent.audit import audit
@@ -38,6 +39,14 @@ def on_position(db: Session, job_id: int, user_id: int) -> bool:
     return db.query(WorkAssignment.id).filter(
         WorkAssignment.job_id == job_id, WorkAssignment.user_id == user_id,
         WorkAssignment.status == "active").first() is not None
+
+
+def may_use_stage(db: Session, user: User, job_id: int) -> bool:
+    """May this person put a candidate of the job in Client Submission?"""
+    if user.role in ADMIN_ROLES or getattr(user, "can_allocate", False) or on_position(db, job_id, user.id):
+        return True
+    return db.query(WorkAssignment.id).filter(
+        WorkAssignment.job_id == job_id, WorkAssignment.status == "active").first() is None
 
 
 def _submissions(db: Session, org_id: int, job_id: int) -> Dict[int, WorkEvent]:
@@ -84,6 +93,8 @@ def mark_submitted(db: Session, caller: OpsCaller, candidate_id: int) -> dict:
         raise _err(403, "not_on_position", "Only the position's owner, its supporters and allocators can do this.")
     new = events.record(db, org_id=caller.org_id, job_id=job.id, kind="submitted", user_id=caller.user_id,
                         source="manual", candidate_id=cand.id)
+    if cand.candidate_stage in (None, "", "Candidates", "AI Round"):
+        cand.candidate_stage = events.SUBMISSION_STAGE
     if new:
         audit(db, actor=caller.actor, action="ops.candidate.submitted", subject_type="candidate",
               subject_id=cand.id, organization_id=caller.org_id, detail={"job_id": job.id})

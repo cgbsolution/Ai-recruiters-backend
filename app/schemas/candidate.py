@@ -200,7 +200,7 @@ class CandidateRead(BaseModel):
 
 
 class PromoteStageRequest(BaseModel):
-    stage: str  # "AI Round" | "Panel Round" | "Offer-Made" | "Rejected"
+    stage: str  # "AI Round" | "Client Submission" | "Panel Round" | "Offer-Made" | "Rejected"
 
 
 class SendWhatsAppRequest(BaseModel):

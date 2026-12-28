@@ -3,6 +3,7 @@ Work events: who did what on a position, recorded in the same transaction as
 the change it records (work_events is append-only).
 
     candidate added to a job               -> sourced
+    stage -> Client Submission             -> submitted (the person)
     stage -> Panel Round                   -> client_interview
     stage Offer-Made with an offer status  -> offered
     status -> Hired                        -> joined
@@ -35,6 +36,10 @@ them offers, and those must not count as offers.
 dedupe_key makes each event happen once per candidate and job, so moving a
 candidate back and forth between stages counts once. The backfill uses the
 same keys, so history and live events never double count.
+
+The first submission on a position also moves its card from New or Sourcing to
+Submitted on the workboard. Only the first: if someone moves the card back to
+look for more people, later submissions leave it where they put it.
 """
 
 from __future__ import annotations
@@ -49,13 +54,15 @@ from sqlalchemy.orm import Session, attributes
 
 from app.models.candidate import Candidate
 from app.models.job import Job
-from app.models.ops import WORK_EVENT_KINDS, WorkEvent
+from app.models.ops import WORK_EVENT_KINDS, JobOps, WorkEvent
+from app.models.talent import AuditLog
 from app.models.user import User
 from app.ops.credit import session_actor
 
 logger = logging.getLogger(__name__)
 
 AGENT_ADDED_BY = "talent-agent"
+SUBMISSION_STAGE = "Client Submission"  # Candidate.candidate_stage
 OFFER_STATUSES = ("Offered", "Selected", "Hired")
 _COLUMNS = ("organization_id", "job_id", "user_id", "candidate_id", "match_id", "kind", "occurred_at", "source",
             "dedupe_key", "created_at", "updated_at")
@@ -106,7 +113,28 @@ def record(db: Session, *, org_id: int, job_id: int, kind: str, user_id: Optiona
     """Record one event in the caller's transaction. False if it was already recorded."""
     row = event_row(org_id=org_id, job_id=job_id, kind=kind, user_id=user_id, source=source,
                candidate_id=candidate_id, match_id=match_id, occurred_at=occurred_at)
-    return insert_rows(db.connection(), [row]) == 1
+    conn = db.connection()
+    if kind == "submitted":
+        move_card_on_first_submission(conn, [row])
+    return insert_rows(conn, [row]) == 1
+
+
+def move_card_on_first_submission(conn, rows: List[dict]) -> None:
+    """Call before inserting `rows`: positions with no submission yet go to Submitted."""
+    ops, ev = JobOps.__table__, WorkEvent.__table__
+    for job_id, row in {r["job_id"]: r for r in rows if r["kind"] == "submitted"}.items():
+        if conn.execute(sa.select(ev.c.id).where(ev.c.job_id == job_id, ev.c.kind == "submitted").limit(1)).first():
+            continue
+        old = conn.execute(sa.select(ops.c.board_stage).where(ops.c.job_id == job_id).with_for_update()).scalar()
+        if old not in ("new", "sourcing"):
+            continue
+        now = datetime.utcnow()
+        conn.execute(ops.update().where(ops.c.job_id == job_id)
+                     .values(board_stage="submitted", version=ops.c.version + 1, updated_at=now))
+        conn.execute(AuditLog.__table__.insert().values(
+            at=now, organization_id=row["organization_id"], action="ops.job.moved", subject_type="job",
+            subject_id=str(job_id), actor=f"user:{row['user_id']}" if row["user_id"] else "system",
+            detail={"from": old, "to": "submitted", "via": "first submission"}))
 
 
 def submitted_by_agent(db: Session, match) -> bool:
@@ -144,6 +172,8 @@ def _kinds(obj: Candidate, is_new: bool) -> List[str]:
     else:
         stage_new, status_new = _changed_to(obj, "candidate_stage"), _changed_to(obj, "status")
         kinds = ["sourced"] if _changed_to(obj, "job_id") is not None else []
+    if stage_new == SUBMISSION_STAGE:
+        kinds.append("submitted")
     if stage_new == "Panel Round":
         kinds.append("client_interview")
     if (stage_new or status_new) and stage == "Offer-Made" and status in OFFER_STATUSES:
@@ -217,4 +247,5 @@ def _record_candidate_events(session: Session, flush_context) -> None:
                 user_id, source = person, "manual"
             rows.append(event_row(org_id=org_id, job_id=obj.job_id, kind=kind, user_id=user_id, source=source,
                              candidate_id=obj.id))
+    move_card_on_first_submission(conn, rows)
     insert_rows(conn, rows)

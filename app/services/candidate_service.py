@@ -298,8 +298,9 @@ def update_candidate(
             )
 
     # When status changes, auto-sync candidate_stage and interview_status
+    # (an edit form sends the unchanged status back: that must not reset the stage)
     new_status = updates.get("status")
-    if new_status:
+    if new_status and new_status != getattr(candidate.status, "value", candidate.status):
         if "candidate_stage" not in updates and new_status in _STATUS_TO_STAGE:
             updates["candidate_stage"] = _STATUS_TO_STAGE[new_status]
         if "interview_status" not in updates and new_status in _STATUS_TO_INTERVIEW_STATUS:

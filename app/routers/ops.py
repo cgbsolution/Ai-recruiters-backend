@@ -16,7 +16,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -24,7 +24,7 @@ from app.auth import get_current_user
 from app.authz import authorize_job
 from app.database import get_db
 from app.models.job import Job
-from app.ops import backfill, board, output, plan, setup, submissions, suggest
+from app.ops import backfill, board, notify, output, plan, setup, submissions, suggest
 from app.ops.access import OpsCaller, admin_caller, allocator_caller, board_caller, ops_caller
 from app.refs import CandidateId, JobId
 
@@ -124,11 +124,13 @@ class AssignIn(BaseModel):
 
 
 @router.post("/jobs/{job_id}/assign", summary="Give a position an owner or a supporter (allocators)")
-def post_assign(job_id: JobId, body: AssignIn, caller: OpsCaller = Depends(allocator_caller),
-                db: Session = Depends(get_db)):
+def post_assign(job_id: JobId, body: AssignIn, background: BackgroundTasks,
+                caller: OpsCaller = Depends(allocator_caller), db: Session = Depends(get_db)):
     job = _job(db, caller, job_id)
-    return board.assign(db, caller, job.id, user_id=body.user_id, role=body.role, target=body.target,
+    out = board.assign(db, caller, job.id, user_id=body.user_id, role=body.role, target=body.target,
                         version=body.version, confirm_over_capacity=body.confirm_over_capacity)
+    notify.send_queued(db, background)
+    return out
 
 
 class ReleaseIn(BaseModel):
@@ -258,10 +260,12 @@ class MoveBlockIn(BaseModel):
 
 @router.post("/plan-blocks/{block_id}/move",
              summary="Move planned hours to another day or person on the same position (allocators, owner)")
-def post_move_block(block_id: int, body: MoveBlockIn, caller: OpsCaller = Depends(board_caller),
-                    db: Session = Depends(get_db)):
-    return plan.move_block(db, caller, block_id, work_date=body.work_date, user_id=body.user_id,
-                           add_support=body.add_support, confirm_over_capacity=body.confirm_over_capacity)
+def post_move_block(block_id: int, body: MoveBlockIn, background: BackgroundTasks,
+                    caller: OpsCaller = Depends(board_caller), db: Session = Depends(get_db)):
+    out = plan.move_block(db, caller, block_id, work_date=body.work_date, user_id=body.user_id,
+                          add_support=body.add_support, confirm_over_capacity=body.confirm_over_capacity)
+    notify.send_queued(db, background)
+    return out
 
 
 # ── Output ──────────────────────────────────────────────────────────────────
