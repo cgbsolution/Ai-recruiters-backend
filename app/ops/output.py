@@ -35,6 +35,7 @@ from app.models.user import User
 from app.ops import capacity
 from app.ops.access import OpsCaller
 from app.ops.board import cards, iso
+from app.ops.live import live_job_ids, shown_stage
 from app.refs import encode_ref
 
 GROUPS = ("user", "client", "job")
@@ -158,11 +159,13 @@ def output(db: Session, caller: OpsCaller, *, start: Optional[date] = None, end:
     assignments = aq.all()
     target_by: Dict[str, float] = {}
     positions_by: Dict[str, set] = {}
+    live = {j for (j,) in db.execute(live_job_ids(org))}
+    current = hi > datetime.utcnow()  # a past period keeps the targets of jobs that ended since
     for a, client_id in assignments:
         key = line_of(a.user_id, "manual", a.job_id, client_id)
-        if a.status == "active":
+        if a.status == "active" and a.job_id in live:
             positions_by.setdefault(key, set()).add(a.job_id)
-        if a.target_submissions:
+        if a.target_submissions and (a.job_id in live or not current):
             share = a.target_submissions * _overlap_days(lo, hi, a.assigned_at, a.released_at) / 7
             target_by[key] = target_by.get(key, 0.0) + share
 
@@ -222,8 +225,7 @@ def output(db: Session, caller: OpsCaller, *, start: Optional[date] = None, end:
     else:
         open_ids = set()
         if not me_only:
-            open_ids = {jid for (jid,) in db.query(JobOps.job_id).filter(JobOps.organization_id == org,
-                                                                          JobOps.board_stage != "closed")}
+            open_ids = live
         keys = set(counts) | set(positions_by) | set(planned_by) | {f"job:{j}" for j in open_ids}
         job_ids = [int(k[4:]) for k in keys]
         jobs = {j.id: j for j in db.query(Job).filter(Job.id.in_(job_ids or [0]))}
@@ -233,7 +235,8 @@ def output(db: Session, caller: OpsCaller, *, start: Optional[date] = None, end:
             jid = int(k[4:])
             job = jobs.get(jid)
             rows.append(_row(k, job.title if job else "Deleted job", "job", counts, human, target_by, positions_by,
-                             planned_by, None, job_ref=encode_ref("job", jid), stage=stages.get(jid)))
+                             planned_by, None, job_ref=encode_ref("job", jid), 
+                             stage=shown_stage(job.status, stages.get(jid)) if job else None))
 
     # ── Measures ────────────────────────────────────────────────────────────
     people = _empty()

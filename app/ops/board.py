@@ -42,6 +42,7 @@ from app.models.talent import AuditLog, JobMatch
 from app.models.user import User
 from app.ops import capacity, notify, ranking
 from app.ops.access import OpsCaller, require_allocator
+from app.ops.live import shown_stage
 from app.refs import encode_ref
 from app.talent.audit import audit
 
@@ -97,6 +98,7 @@ def ensure_job_ops(db: Session, org_id: int, job_ids: Optional[Iterable[int]] = 
     """Create the missing job_ops rows for the organization's jobs (all of
     them, or just `job_ids`). Safe to run any number of times, concurrently.
     Owners are never guessed: new rows are unassigned. Returns rows created."""
+    _reopen_stuck(db, org_id)
     q = (db.query(Job.id, Job.status, Job.created_at)
          .outerjoin(JobOps, JobOps.job_id == Job.id)
          .filter(Job.organization_id == org_id, JobOps.job_id.is_(None)))
@@ -121,6 +123,24 @@ def ensure_job_ops(db: Session, org_id: int, job_ids: Optional[Iterable[int]] = 
         for job_id, status, created_at in missing
     ])
     return len(missing)
+
+
+def _reopen_stuck(db: Session, org_id: int) -> None:
+    """Cards that started Closed because the job was finished, and whose job
+    was opened again before app.ops.events followed that. A card someone moved
+    to Closed is left alone."""
+    stuck = [j for (j,) in db.query(JobOps.job_id).join(Job, Job.id == JobOps.job_id).filter(
+        JobOps.organization_id == org_id, JobOps.board_stage == "closed", Job.status == JobStatus.open)]
+    if not stuck:
+        return
+    by_hand = {a.subject_id for a in db.query(AuditLog).filter(
+        AuditLog.organization_id == org_id, AuditLog.action == "ops.job.moved", AuditLog.subject_type == "job",
+        AuditLog.subject_id.in_([str(j) for j in stuck])) if (a.detail or {}).get("to") == "closed"}
+    ids = [j for j in stuck if str(j) not in by_hand]
+    if ids:
+        db.execute(sa.update(JobOps).where(JobOps.job_id.in_(ids), JobOps.board_stage == "closed")
+                   .values(board_stage="new", version=JobOps.version + 1, updated_at=datetime.utcnow())
+                   .execution_options(synchronize_session=False))
 
 
 def _claim(db: Session, job_id: int, version: int, **values) -> bool:
@@ -208,6 +228,7 @@ def cards(db: Session, caller: OpsCaller, job_ids: Optional[Iterable[int]] = Non
         held = by_job.get(job.id, [])
         owner = next((a for a in held if a.role == "owner"), None)
         client = clients.get(ops.client_id) if ops.client_id else None
+        stage = shown_stage(job.status, ops.board_stage)
         item = {
             "ref": encode_ref("job", job.id),
             "id": job.id,
@@ -217,13 +238,13 @@ def cards(db: Session, caller: OpsCaller, job_ids: Optional[Iterable[int]] = Non
             "job_status": job.status.value if hasattr(job.status, "value") else str(job.status),
             "client": {"id": client.id, "name": client.name} if client else None,
             "priority": ops.priority,
-            "stage": ops.board_stage,
+            "stage": stage,
             "rank": ops.board_rank,
             "version": ops.version,
             "received_at": iso(ops.received_at),
             "first_profiles_due_at": iso(ops.first_profiles_due_at),
             "target_close_date": iso(ops.target_close_date),
-            "due_state": _due_state(ops.board_stage, ops.first_profiles_due_at, now),
+            "due_state": _due_state(stage, ops.first_profiles_due_at, now),
             "owner": _person(owner, names) if owner else None,
             "support": [_person(a, names) for a in held if a.role == "support"],
             "submitted_this_week": int(submitted.get(job.id, 0)),
@@ -393,6 +414,9 @@ def move(db: Session, caller: OpsCaller, job_id: int, *, stage: str, version: in
         raise _err(422, "bad_stage", f"Unknown stage '{stage}'.")
     _require_editor(db, caller, job_id)
     row = _ops_row(db, caller, job_id)
+    job = db.get(Job, job_id)
+    if job is not None and job.status != JobStatus.open:
+        raise _err(422, "job_not_open", f"This job is {job.status.value}. Set it to Open in Job Openings first.")
     neighbours = {}
     for key, other in (("before", before), ("after", after)):
         if other is None or other == job_id:

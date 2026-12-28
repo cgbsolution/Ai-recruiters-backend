@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.models.ops import RecruiterProfile, WorkAssignment, WorkPlanBlock
 from app.models.user import User, UserRole
+from app.ops.live import live_job_ids
 
 DEFAULT_WEEKLY_MINUTES = 2400
 WORKDAYS = 5
@@ -129,7 +130,7 @@ def team(db: Session, org_id: int, week_start: date, *, allocatable_only: bool =
     positions: Dict[int, int] = dict(
         db.query(WorkAssignment.user_id, sa.func.count())
         .filter(WorkAssignment.organization_id == org_id, WorkAssignment.status == "active",
-                WorkAssignment.user_id.in_(ids or [0]))
+                WorkAssignment.user_id.in_(ids or [0]), WorkAssignment.job_id.in_(live_job_ids(org_id)))
         .group_by(WorkAssignment.user_id).all()
     )
 

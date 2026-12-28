@@ -53,7 +53,7 @@ from sqlalchemy import event
 from sqlalchemy.orm import Session, attributes
 
 from app.models.candidate import Candidate
-from app.models.job import Job
+from app.models.job import Job, JobStatus
 from app.models.ops import WORK_EVENT_KINDS, JobOps, WorkEvent
 from app.models.talent import AuditLog
 from app.models.user import User
@@ -197,6 +197,22 @@ def _ready(conn) -> bool:
         if not _table_ready[url]:
             logger.warning("work_events table missing: run the migrations; work is not being recorded")
     return _table_ready[url]
+
+
+@event.listens_for(Session, "after_flush")
+def _reopen_card_with_its_job(session: Session, flush_context) -> None:
+    """A job set back to Open is live again, so its card can't stay Closed."""
+    ids = []
+    for obj in session.dirty:
+        if isinstance(obj, Job) and attributes.get_history(obj, "status").deleted and \
+                _changed_to(obj, "status") == JobStatus.open.value:
+            ids.append(obj.id)
+    if not ids:
+        return
+    conn, ops = session.connection(), JobOps.__table__
+    if _ready(conn):
+        conn.execute(ops.update().where(ops.c.job_id.in_(ids), ops.c.board_stage == "closed")
+                     .values(board_stage="new", version=ops.c.version + 1, updated_at=datetime.utcnow()))
 
 
 @event.listens_for(Session, "after_flush")

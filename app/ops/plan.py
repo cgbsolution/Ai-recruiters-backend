@@ -34,6 +34,7 @@ from app.models.ops import PLAN_ACTIVITIES, Client, JobOps, WorkAssignment, Work
 from app.ops import capacity, notify
 from app.ops.access import OpsCaller, require_allocator
 from app.ops.board import ensure_job_ops, is_owner
+from app.ops.live import live_job_ids
 from app.refs import encode_ref
 from app.talent.audit import audit
 
@@ -90,15 +91,14 @@ def _over(person: capacity.Member, planned_after: int) -> HTTPException:
 def week_plan(db: Session, caller: OpsCaller, day: date) -> dict:
     start, end = capacity.week_of(day)
     org = caller.org_id
+    live = {j for (j,) in db.execute(live_job_ids(org))}
     active = (db.query(WorkAssignment, Job.title, JobOps.client_id)
               .join(Job, Job.id == WorkAssignment.job_id)
               .outerjoin(JobOps, JobOps.job_id == WorkAssignment.job_id)
               .filter(WorkAssignment.organization_id == org, WorkAssignment.status == "active")
               .order_by(sa.func.lower(Job.title), WorkAssignment.id).all())
     owners = {a.job_id: a.user_id for a, _, _ in active if a.role == "owner"}
-    on_positions = {a.user_id for a, _, _ in active}
-    members = [m for m in capacity.team(db, org, start)
-               if m.is_allocatable or m.user_id in on_positions]
+    on_positions = {a.user_id for a, _, _ in active if a.job_id in live}
     clients = dict(db.query(Client.id, Client.name).filter(Client.organization_id == org).all())
     by_id = {a.id: (a, title, client_id) for a, title, client_id in active}
 
@@ -106,11 +106,17 @@ def week_plan(db: Session, caller: OpsCaller, day: date) -> dict:
               .filter(WorkPlanBlock.organization_id == org, WorkPlanBlock.assignment_id.in_(list(by_id) or [0]),
                       WorkPlanBlock.work_date >= start, WorkPlanBlock.work_date <= end)
               .order_by(WorkPlanBlock.work_date, WorkPlanBlock.id).all())
+    # Ended jobs stay only where time was planned on them this week.
+    planned_ids = {b.assignment_id for b in blocks}
+    on_positions |= {by_id[i][0].user_id for i in planned_ids}
+    active = [row for row in active if row[0].job_id in live or row[0].id in planned_ids]
     per_day: Dict[tuple, int] = {}
     for b in blocks:
         a = by_id[b.assignment_id][0]
         per_day[(a.user_id, b.work_date)] = per_day.get((a.user_id, b.work_date), 0) + b.minutes
 
+    members = [m for m in capacity.team(db, org, start)
+               if m.is_allocatable or m.user_id in on_positions]
     days = [start + timedelta(days=i) for i in range(7)]
     people = []
     for m in members:

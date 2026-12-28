@@ -13,10 +13,12 @@ import sqlalchemy as sa
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.models.job import Job
 from app.models.ops import Client, JobOps, RecruiterProfile
 from app.models.user import User, UserRole
 from app.ops import capacity
 from app.ops.access import OpsCaller, ops_flags, require_admin, set_ops_flags
+from app.ops.live import is_live
 from app.ops.domains import DomainError, clean_domains
 from app.talent.audit import audit
 
@@ -38,9 +40,9 @@ def client_out(c: Client, open_positions: int = 0) -> dict:
 
 def list_clients(db: Session, caller: OpsCaller) -> List[dict]:
     require_admin(caller)
-    counts = dict(db.query(JobOps.client_id, sa.func.count())
+    counts = dict(db.query(JobOps.client_id, sa.func.count()).join(Job, Job.id == JobOps.job_id)
                   .filter(JobOps.organization_id == caller.org_id, JobOps.client_id.isnot(None),
-                          JobOps.board_stage != "closed")
+                          is_live())
                   .group_by(JobOps.client_id).all())
     rows = (db.query(Client).filter(Client.organization_id == caller.org_id)
             .order_by(Client.is_active.desc(), sa.func.lower(Client.name)).all())
